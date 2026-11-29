@@ -1,0 +1,14 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+
+# Editor / OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Runtime temp files
+.*.tmp

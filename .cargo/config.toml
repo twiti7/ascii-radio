@@ -1,0 +1,6 @@
+[env]
+# Work around upstream fdk-aac-sys (common_fix.h:409) fMax(SHORT) redefinition
+# on 64-bit Windows GNU/MinGW where neither __LP64__ nor _MSC_VER is defined.
+# Safe because fdk-aac only uses __LP64__ to alias LONG -> INT (both 32-bit on Windows)
+# and never includes <windows.h>. Does not affect Windows MSVC, Linux, or macOS builds.
+CFLAGS_x86_64_pc_windows_gnu = { value = "-D__LP64__", force = false }

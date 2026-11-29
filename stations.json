@@ -1,0 +1,476 @@
+{
+  "settings": {
+    "theme": "CyberNeon",
+    "visualizer": "SpectrumBars",
+    "font": "Block",
+    "volume": 1.0,
+    "muted": false,
+    "last_station_url": null
+  },
+  "stations": [
+    {
+      "name": "Radio 357",
+      "url": "https://stream.radio357.pl/",
+      "country": "Poland",
+      "genre": "Eclectic",
+      "format": "MP3",
+      "favorite": true
+    },
+    {
+      "name": "Radio 357 (HLS)",
+      "url": "https://stream.rcs.revma.com/ye5kghkgcm0uv/hls.m3u8",
+      "country": "Poland",
+      "genre": "Eclectic",
+      "format": "HLS",
+      "favorite": true
+    },
+    {
+      "name": "Radio Nowy Swiat",
+      "url": "https://stream.rcs.revma.com/ypqt40u0x1zuv",
+      "country": "Poland",
+      "genre": "Eclectic",
+      "format": "MP3",
+      "favorite": true
+    },
+    {
+      "name": "Polskie Radio Jedynka (HLS)",
+      "url": "https://stream11.polskieradio.pl/pr1/pr1.sdp/playlist.m3u8",
+      "country": "Poland",
+      "genre": "Public / News / Music",
+      "format": "HLS",
+      "favorite": false
+    },
+    {
+      "name": "Polskie Radio Dwojka (HLS)",
+      "url": "https://stream12.polskieradio.pl/pr2/pr2.sdp/playlist.m3u8",
+      "country": "Poland",
+      "genre": "Classical / Culture",
+      "format": "HLS",
+      "favorite": true
+    },
+    {
+      "name": "Polskie Radio Trojka (HLS)",
+      "url": "https://stream13.polskieradio.pl/pr3/pr3.sdp/playlist.m3u8",
+      "country": "Poland",
+      "genre": "Alternative / Rock / Culture",
+      "format": "HLS",
+      "favorite": true
+    },
+    {
+      "name": "Polskie Radio Czworka (HLS)",
+      "url": "https://stream14.polskieradio.pl/pr4/pr4.sdp/playlist.m3u8",
+      "country": "Poland",
+      "genre": "Electronic / Youth",
+      "format": "HLS",
+      "favorite": false
+    },
+    {
+      "name": "Polskie Radio 24 (HLS)",
+      "url": "https://stream15.polskieradio.pl/pr24/pr24.sdp/playlist.m3u8",
+      "country": "Poland",
+      "genre": "News / Talk",
+      "format": "HLS",
+      "favorite": false
+    },
+    {
+      "name": "Polskie Radio Chopin",
+      "url": "http://stream3.polskieradio.pl:8910/",
+      "country": "Poland",
+      "genre": "Classical / Piano",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Polskie Radio Kierowcow",
+      "url": "http://stream3.polskieradio.pl:8918/",
+      "country": "Poland",
+      "genre": "Travel / Pop & Rock",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Antyradio",
+      "url": "https://r.dcs.redcdn.pl/sc/o2/Eurozet/live/antyradio.livx?audio=5",
+      "country": "Poland",
+      "genre": "Rock / Metal",
+      "format": "MP3",
+      "favorite": true
+    },
+    {
+      "name": "Radio ZET",
+      "url": "https://r.dcs.redcdn.pl/sc/o2/Eurozet/live/audio.livx?audio=5",
+      "country": "Poland",
+      "genre": "Pop / Hits",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Chillizet",
+      "url": "https://ch.cdn.eurozet.pl/chi-net.mp3",
+      "country": "Poland",
+      "genre": "Chillout / Lounge",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Meloradio",
+      "url": "https://r.dcs.redcdn.pl/sc/o2/Eurozet/live/meloradio.livx?audio=5",
+      "country": "Poland",
+      "genre": "Soft Pop / Easy Listening",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Radio Plus",
+      "url": "https://pl.cdn.eurozet.pl/plu-waw.mp3",
+      "country": "Poland",
+      "genre": "Classic Hits",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Radio TOK FM",
+      "url": "https://radiostream.pl/tuba10-2.mp3",
+      "country": "Poland",
+      "genre": "News / Talk",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Radio Zlote Przeboje",
+      "url": "https://radiostream.pl/tuba9-1.mp3",
+      "country": "Poland",
+      "genre": "Classic Hits / Oldies",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Rock Radio",
+      "url": "https://radiostream.pl/tuba8-1.mp3",
+      "country": "Poland",
+      "genre": "Classic Rock",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Radio Pogoda",
+      "url": "http://stream30.radiostream.pl/tuba138-1.mp3",
+      "country": "Poland",
+      "genre": "Oldies / Retro",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "RMF FM",
+      "url": "https://rs201-krk-cyfronet.rmfstream.pl/rmf_fm",
+      "country": "Poland",
+      "genre": "Pop & Rock",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "RMF MAXXX",
+      "url": "https://rs101-krk.rmfstream.pl/rmf_maxxx",
+      "country": "Poland",
+      "genre": "Dance / Hits",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "RMF Classic",
+      "url": "https://rs201-krk-cyfronet.rmfstream.pl/rmf_classic",
+      "country": "Poland",
+      "genre": "Film & Classical",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "RMF24",
+      "url": "https://rs201-krk-cyfronet.rmfstream.pl/rmf_24",
+      "country": "Poland",
+      "genre": "News / Music",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Eska Rock",
+      "url": "https://waw.ic.smcdn.pl/2380-1.mp3",
+      "country": "Poland",
+      "genre": "Rock",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Radio Eska",
+      "url": "https://waw.ic.smcdn.pl/2330-1.mp3",
+      "country": "Poland",
+      "genre": "Pop / Hits",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "VOX FM",
+      "url": "https://waw.ic.smcdn.pl/2320-1.mp3",
+      "country": "Poland",
+      "genre": "Dance / Disco",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Radio RAM",
+      "url": "http://stream4.nadaje.com:9220/ram",
+      "country": "Poland",
+      "genre": "Chillout / Jazz / Indie",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Radio Kampus",
+      "url": "http://193.0.98.66:8005/",
+      "country": "Poland",
+      "genre": "Indie / Electronic / Alternative",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Radio Krakow",
+      "url": "http://stream3.nadaje.com:9116/radiokrakow",
+      "country": "Poland",
+      "genre": "Regional / Culture / Music",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Radio Wroclaw",
+      "url": "http://stream4.nadaje.com:9240/prw",
+      "country": "Poland",
+      "genre": "Regional / Rock & Pop",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Radio Gdansk",
+      "url": "http://stream.task.gda.pl:8000/rg1",
+      "country": "Poland",
+      "genre": "Regional / Pop & News",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "SmoothJazz.com.pl",
+      "url": "https://bcast.vigormultimedia.com:48888/sjcompl320mp3",
+      "country": "Poland",
+      "genre": "Smooth Jazz 320k",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "BBC Radio 1",
+      "url": "https://a.files.bbci.co.uk/ms6/live/3441A116-B12E-4D2F-ACA8-C1984642FA4B/audio/simulcast/hls/nonuk/pc_hd_abr_v2/ak/bbc_radio_one.m3u8",
+      "country": "United Kingdom",
+      "genre": "Pop / New Music",
+      "format": "HLS",
+      "favorite": true
+    },
+    {
+      "name": "BBC Radio 1Xtra",
+      "url": "https://a.files.bbci.co.uk/ms6/live/3441A116-B12E-4D2F-ACA8-C1984642FA4B/audio/simulcast/hls/nonuk/pc_hd_abr_v2/ak/bbc_1xtra.m3u8",
+      "country": "United Kingdom",
+      "genre": "Hip-Hop / R&B / Grime",
+      "format": "HLS",
+      "favorite": false
+    },
+    {
+      "name": "BBC Radio 2",
+      "url": "https://a.files.bbci.co.uk/ms6/live/3441A116-B12E-4D2F-ACA8-C1984642FA4B/audio/simulcast/hls/nonuk/pc_hd_abr_v2/ak/bbc_radio_two.m3u8",
+      "country": "United Kingdom",
+      "genre": "Adult Contemporary / Hits",
+      "format": "HLS",
+      "favorite": false
+    },
+    {
+      "name": "BBC Radio 3",
+      "url": "https://a.files.bbci.co.uk/ms6/live/3441A116-B12E-4D2F-ACA8-C1984642FA4B/audio/simulcast/hls/nonuk/pc_hd_abr_v2/ak/bbc_radio_three.m3u8",
+      "country": "United Kingdom",
+      "genre": "Classical / Jazz / Arts",
+      "format": "HLS",
+      "favorite": false
+    },
+    {
+      "name": "BBC Radio 4",
+      "url": "https://a.files.bbci.co.uk/ms6/live/3441A116-B12E-4D2F-ACA8-C1984642FA4B/audio/simulcast/hls/nonuk/pc_hd_abr_v2/ak/bbc_radio_fourfm.m3u8",
+      "country": "United Kingdom",
+      "genre": "News / Drama / Talk",
+      "format": "HLS",
+      "favorite": false
+    },
+    {
+      "name": "BBC Radio 6 Music",
+      "url": "https://a.files.bbci.co.uk/ms6/live/3441A116-B12E-4D2F-ACA8-C1984642FA4B/audio/simulcast/hls/nonuk/pc_hd_abr_v2/ak/bbc_6music.m3u8",
+      "country": "United Kingdom",
+      "genre": "Indie / Alternative",
+      "format": "HLS",
+      "favorite": true
+    },
+    {
+      "name": "BBC World Service",
+      "url": "https://as-hls-ww-live.akamaized.net/pool_87948813/live/ww/bbc_world_service/bbc_world_service.isml/bbc_world_service-audio=96000.norewind.m3u8",
+      "country": "United Kingdom",
+      "genre": "World News",
+      "format": "HLS",
+      "favorite": false
+    },
+    {
+      "name": "SomaFM Groove Salad",
+      "url": "https://ice2.somafm.com/groovesalad-128-mp3",
+      "country": "USA",
+      "genre": "Ambient / Chillout",
+      "format": "MP3",
+      "favorite": true
+    },
+    {
+      "name": "SomaFM Drone Zone",
+      "url": "https://ice2.somafm.com/dronezone-128-mp3",
+      "country": "USA",
+      "genre": "Atmospheric / Drone",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "SomaFM DEF CON Radio",
+      "url": "https://ice2.somafm.com/defcon-128-mp3",
+      "country": "USA",
+      "genre": "Electronic / Hacker",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "SomaFM Lush",
+      "url": "https://ice2.somafm.com/lush-128-mp3",
+      "country": "USA",
+      "genre": "Vocal Electronica",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Nightride FM",
+      "url": "https://stream.nightride.fm/nightride.mp3",
+      "country": "USA",
+      "genre": "Synthwave / Retrowave",
+      "format": "MP3",
+      "favorite": true
+    },
+    {
+      "name": "Radio Paradise Main",
+      "url": "https://stream.radioparadise.com/aac-320",
+      "country": "USA",
+      "genre": "Eclectic / Rock",
+      "format": "AAC",
+      "favorite": false
+    },
+    {
+      "name": "Radio Paradise FLAC",
+      "url": "https://stream.radioparadise.com/flac",
+      "country": "USA",
+      "genre": "Eclectic / Lossless",
+      "format": "FLAC",
+      "favorite": false
+    },
+    {
+      "name": "Radio Paradise Mellow FLAC",
+      "url": "https://stream.radioparadise.com/mellow-flac",
+      "country": "USA",
+      "genre": "Mellow / Lossless",
+      "format": "FLAC",
+      "favorite": false
+    },
+    {
+      "name": "Radio Paradise Rock FLAC",
+      "url": "https://stream.radioparadise.com/rock-flac",
+      "country": "USA",
+      "genre": "Rock / Lossless",
+      "format": "FLAC",
+      "favorite": false
+    },
+    {
+      "name": "FIP Radio France",
+      "url": "https://stream.radiofrance.fr/fip/fip_hifi.m3u8",
+      "country": "France",
+      "genre": "Eclectic / Jazz / World",
+      "format": "HLS",
+      "favorite": false
+    },
+    {
+      "name": "France Inter",
+      "url": "https://stream.radiofrance.fr/franceinter/franceinter_hifi.m3u8",
+      "country": "France",
+      "genre": "News / Culture / Music",
+      "format": "HLS",
+      "favorite": false
+    },
+    {
+      "name": "France Musique",
+      "url": "https://stream.radiofrance.fr/francemusique/francemusique_hifi.m3u8",
+      "country": "France",
+      "genre": "Classical / Jazz",
+      "format": "HLS",
+      "favorite": false
+    },
+    {
+      "name": "Deutschlandfunk",
+      "url": "https://st01.sslstream.dlf.de/dlf/01/high/aac/stream.aac",
+      "country": "Germany",
+      "genre": "News / Culture",
+      "format": "AAC",
+      "favorite": false
+    },
+    {
+      "name": "BR-KLASSIK",
+      "url": "https://dispatcher.rndfnk.com/br/brklassik/live/mp3/high",
+      "country": "Germany",
+      "genre": "Classical",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "Radio Swiss Jazz",
+      "url": "https://stream.srg-ssr.ch/m/rsj/aacp_96",
+      "country": "Switzerland",
+      "genre": "Jazz",
+      "format": "AAC",
+      "favorite": false
+    },
+    {
+      "name": "Radio Swiss Classic",
+      "url": "https://stream.srg-ssr.ch/m/rsc_de/aacp_96",
+      "country": "Switzerland",
+      "genre": "Classical",
+      "format": "AAC",
+      "favorite": false
+    },
+    {
+      "name": "Radio Swiss Pop",
+      "url": "https://stream.srg-ssr.ch/m/rsp/aacp_96",
+      "country": "Switzerland",
+      "genre": "Pop",
+      "format": "AAC",
+      "favorite": false
+    },
+    {
+      "name": "NPO Radio 2",
+      "url": "https://icecast.omroep.nl/radio2-bb-mp3",
+      "country": "Netherlands",
+      "genre": "Pop / Classic Hits",
+      "format": "MP3",
+      "favorite": false
+    },
+    {
+      "name": "NPO 3FM",
+      "url": "https://icecast.omroep.nl/3fm-bb-mp3",
+      "country": "Netherlands",
+      "genre": "Alternative / Pop",
+      "format": "MP3",
+      "favorite": false
+    }
+  ]
+}
