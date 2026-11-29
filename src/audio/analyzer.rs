@@ -199,8 +199,8 @@ impl AudioAnalyzer {
 
             let mut max_mag = 0.0_f32;
             let mut sum_mag = 0.0_f32;
-            for k in bin_start..bin_end {
-                let mag = self.fft_buf[k].norm() * norm_scale;
+            for bin in &self.fft_buf[bin_start..bin_end] {
+                let mag = bin.norm() * norm_scale;
                 max_mag = max_mag.max(mag);
                 sum_mag += mag;
             }
