@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      sign_windows:
+        description: "Sign Windows binary with SignPath (uses test-signing policy)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -54,6 +59,64 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
+      - name: Upload unsigned Windows binary for SignPath
+        if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID != '' && (startsWith(github.ref, 'refs/tags/v') || inputs.sign_windows)
+        id: upload-unsigned-windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/ascii-radio.exe
+          retention-days: 1
+
+      - name: Sign Windows binary with SignPath
+        if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID != '' && (startsWith(github.ref, 'refs/tags/v') || inputs.sign_windows)
+        uses: SignPath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'ascii-radio' }}
+          signing-policy-slug: ${{ startsWith(github.ref, 'refs/tags/v') && (vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing') || 'test-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG || 'default' }}
+          github-artifact-id: ${{ steps.upload-unsigned-windows.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-windows
+
+      - name: Replace binary with signed executable and verify signature
+        if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID != '' && (startsWith(github.ref, 'refs/tags/v') || inputs.sign_windows)
+        shell: pwsh
+        env:
+          IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          $signedExe = Get-ChildItem -Path "signed-windows" -Filter "ascii-radio.exe" -Recurse -File | Select-Object -First 1
+          if (-not $signedExe) {
+            $zip = Get-ChildItem -Path "signed-windows" -Filter "*.zip" -Recurse -File | Select-Object -First 1
+            if ($zip) {
+              Expand-Archive -Path $zip.FullName -DestinationPath "signed-windows-extracted" -Force
+              $signedExe = Get-ChildItem -Path "signed-windows-extracted" -Filter "ascii-radio.exe" -Recurse -File | Select-Object -First 1
+            }
+          }
+          if (-not $signedExe) {
+            Write-Error "Signed ascii-radio.exe was not found in signed-windows."
+            exit 1
+          }
+
+          $targetBin = "target/${{ matrix.target }}/release/ascii-radio.exe"
+          Copy-Item -Path $signedExe.FullName -Destination $targetBin -Force
+
+          $sig = Get-AuthenticodeSignature -FilePath $targetBin
+          Write-Host "Signature status: $($sig.Status), Subject: $($sig.SignerCertificate.Subject)"
+          if ($env:IS_RELEASE_TAG -eq "true") {
+            if ($sig.Status -ne "Valid") {
+              Write-Error "Expected Valid Authenticode signature for release tag, got '$($sig.Status)'."
+              exit 1
+            }
+          } else {
+            if ($null -eq $sig.SignerCertificate) {
+              Write-Error "Expected signed certificate for test-signing, but SignerCertificate is null."
+              exit 1
+            }
+          }
+
       - name: Package release archive
         id: pkg
         shell: bash
@@ -96,6 +159,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: artifacts
           merge-multiple: true
 
@@ -105,6 +169,52 @@ jobs:
           cd artifacts
           cat *.sha256 > SHA256SUMS.txt
 
+      - name: Generate Homebrew formula
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          REPO="${GITHUB_REPOSITORY}"
+          SHA_MAC_ARM=$(awk '{print $1}' "artifacts/ascii-radio-${VERSION}-aarch64-apple-darwin.tar.gz.sha256")
+          SHA_MAC_INTEL=$(awk '{print $1}' "artifacts/ascii-radio-${VERSION}-x86_64-apple-darwin.tar.gz.sha256")
+          SHA_LINUX=$(awk '{print $1}' "artifacts/ascii-radio-${VERSION}-x86_64-unknown-linux-gnu.tar.gz.sha256")
+
+          cat <<EOF > artifacts/ascii-radio.rb
+          class AsciiRadio < Formula
+            desc "Lightweight cross-platform ASCII/Unicode console radio stream player"
+            homepage "https://github.com/${REPO}"
+            version "${VERSION}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/${REPO}/releases/download/v${VERSION}/ascii-radio-${VERSION}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_ARM}"
+              end
+
+              on_intel do
+                url "https://github.com/${REPO}/releases/download/v${VERSION}/ascii-radio-${VERSION}-x86_64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_INTEL}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/${REPO}/releases/download/v${VERSION}/ascii-radio-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX}"
+              end
+            end
+
+            def install
+              bin.install "ascii-radio"
+              pkgshare.install "stations.json" if File.exist?("stations.json")
+            end
+
+            test do
+              assert_match "ascii-radio", shell_output("#{bin}/ascii-radio --help")
+            end
+          end
+          EOF
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -112,4 +222,32 @@ jobs:
             artifacts/*.tar.gz
             artifacts/*.zip
             artifacts/SHA256SUMS.txt
+            artifacts/ascii-radio.rb
           generate_release_notes: true
+
+      - name: Update Homebrew tap
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || format('{0}/homebrew-tap', github.repository_owner) }}
+        run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_TOKEN is not set; skipping Homebrew tap update."
+            exit 0
+          fi
+
+          VERSION="${GITHUB_REF_NAME#v}"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${HOMEBREW_TAP_REPO}.git" homebrew-tap
+          mkdir -p homebrew-tap/Formula
+          cp artifacts/ascii-radio.rb homebrew-tap/Formula/ascii-radio.rb
+
+          cd homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/ascii-radio.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew formula unchanged; nothing to commit."
+          else
+            git commit -m "ascii-radio ${VERSION}"
+            git push -u origin HEAD:main
+          fi

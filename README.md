@@ -27,6 +27,30 @@ A fast, lightweight, cross-platform terminal radio stream player written in pure
 
 ---
 
+## Installation
+
+### macOS / Linux (Homebrew)
+
+```bash
+brew install twiti7/tap/ascii-radio
+```
+
+If you download the `.tar.gz` archive manually from [GitHub Releases](https://github.com/twiti7/ascii-radio/releases) via a browser on macOS and Gatekeeper blocks execution, remove the quarantine attribute before running:
+
+```bash
+xattr -d com.apple.quarantine ./ascii-radio
+```
+
+### Windows (GitHub Releases)
+
+Download the Windows `.zip` archive from [GitHub Releases](https://github.com/twiti7/ascii-radio/releases), extract it, and run `ascii-radio.exe`. If Windows SmartScreen warns on a browser-downloaded archive, click **More info → Run anyway** or unblock the file in PowerShell:
+
+```powershell
+Unblock-File .\ascii-radio.exe
+```
+
+---
+
 ## Quick Start
 
 Run the release binary on Windows:
@@ -120,6 +144,20 @@ On Windows with `stable-x86_64-pc-windows-gnu` and LLVM-MinGW (`clang` + `lld`):
 $env:RUSTFLAGS = "-C link-self-contained=yes -C linker=clang -C link-arg=-fuse-ld=lld"
 cargo build --release
 ```
+
+---
+
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+### Team Roles
+
+- **Committers, Reviewers, and Approvers**: Piotr (`@twiti7`)
+
+### Privacy Policy
+
+`ascii-radio` does not collect, store, or transmit any telemetry, analytics, or personal data. Network connections are made only to the radio stream and playlist URLs selected or added by the user. Station lists and player preferences are stored locally on the user's machine in `stations.json`.
 
 ---
 
