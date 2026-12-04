@@ -3,7 +3,7 @@ use cpal::{Device, SampleFormat, SampleRate, Stream, StreamConfig, SupportedStre
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone)]
 pub struct AudioDeviceInfo {
@@ -38,11 +38,30 @@ impl AudioRing {
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     pub fn clear(&mut self) {
         self.read_pos = 0;
         self.write_pos = 0;
         self.len = 0;
         self.primed = false;
+    }
+
+    pub fn reset_for_sample_rate(&mut self, sample_rate: u32) {
+        let sr = sample_rate.max(8000) as usize;
+        let cap = (sr * 2 * 3 / 2).max(4096);
+        let prebuffer = ((sr * 2 * 18) / 100).min(cap / 2);
+        if self.buf.len() != cap {
+            self.buf = vec![0.0; cap];
+        }
+        self.prebuffer_samples = prebuffer;
+        self.clear();
     }
 
     #[inline]
@@ -151,21 +170,54 @@ impl VisRing {
 
 #[derive(Clone)]
 pub struct AudioSink {
-    pub sample_rate: u32,
-    pub output_format_label: String,
-    pub output_device_name: String,
+    sample_rate: Arc<AtomicU32>,
+    output_format_label: Arc<Mutex<String>>,
+    output_device_name: Arc<Mutex<String>>,
     ring: Arc<Mutex<AudioRing>>,
     vis_ring: Arc<Mutex<VisRing>>,
     volume_bits: Arc<AtomicU32>,
     muted: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     active_session: Arc<AtomicU64>,
-    pub device_available: bool,
+    device_available: Arc<AtomicBool>,
+    stream_error: Arc<AtomicBool>,
+    callback_ticks: Arc<AtomicU64>,
+    audio_generation: Arc<AtomicU64>,
 }
 
 impl AudioSink {
     pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
+        self.sample_rate.load(Ordering::Acquire)
+    }
+
+    pub fn output_format_label(&self) -> String {
+        self.output_format_label
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "HEADLESS".to_string())
+    }
+
+    pub fn output_device_name(&self) -> String {
+        self.output_device_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "No audio device".to_string())
+    }
+
+    pub fn is_device_available(&self) -> bool {
+        self.device_available.load(Ordering::Acquire)
+    }
+
+    pub fn has_stream_error(&self) -> bool {
+        self.stream_error.load(Ordering::Acquire)
+    }
+
+    pub fn callback_ticks(&self) -> u64 {
+        self.callback_ticks.load(Ordering::Acquire)
+    }
+
+    pub fn audio_generation(&self) -> u64 {
+        self.audio_generation.load(Ordering::Acquire)
     }
 
     pub fn vis_ring(&self) -> &Arc<Mutex<VisRing>> {
@@ -222,7 +274,7 @@ impl AudioSink {
             && !cancel.load(Ordering::Relaxed)
             && self.active_session.load(Ordering::Acquire) == session_id
         {
-            if !self.device_available {
+            if !self.is_device_available() {
                 if let Ok(mut vis) = self.vis_ring.try_lock() {
                     vis.push_stereo(stereo_samples);
                 }
@@ -249,7 +301,8 @@ impl AudioSink {
 
 pub struct AudioOutput {
     sink: Arc<AudioSink>,
-    _stream: Option<Stream>,
+    stream: Option<Stream>,
+    stream_id: Arc<AtomicU64>,
 }
 
 impl Default for AudioOutput {
@@ -262,10 +315,9 @@ impl AudioOutput {
     /// Open the default CPAL audio output device using the highest-precision sample format
     /// matching the OS mixer's native sample rate and channel count.
     pub fn new() -> Self {
-        match Self::try_open_cpal() {
-            Ok(out) => out,
-            Err(_) => Self::headless_fallback(),
-        }
+        let mut out = Self::headless_fallback();
+        let _ = out.reopen();
+        out
     }
 
     pub fn sink(&self) -> Arc<AudioSink> {
@@ -281,29 +333,59 @@ impl AudioOutput {
         let vis_ring = Arc::new(Mutex::new(VisRing::new(2048)));
         Self {
             sink: Arc::new(AudioSink {
-                sample_rate,
-                output_format_label: "HEADLESS".to_string(),
-                output_device_name: "No audio device".to_string(),
+                sample_rate: Arc::new(AtomicU32::new(sample_rate)),
+                output_format_label: Arc::new(Mutex::new("HEADLESS".to_string())),
+                output_device_name: Arc::new(Mutex::new("No audio device".to_string())),
                 ring,
                 vis_ring,
                 volume_bits: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
                 muted: Arc::new(AtomicBool::new(false)),
                 paused: Arc::new(AtomicBool::new(false)),
                 active_session: Arc::new(AtomicU64::new(0)),
-                device_available: false,
+                device_available: Arc::new(AtomicBool::new(false)),
+                stream_error: Arc::new(AtomicBool::new(false)),
+                callback_ticks: Arc::new(AtomicU64::new(0)),
+                audio_generation: Arc::new(AtomicU64::new(0)),
             }),
-            _stream: None,
+            stream: None,
+            stream_id: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    fn try_open_cpal() -> Result<Self, String> {
+    /// Drop any existing CPAL stream and reopen the current default output device.
+    pub fn reopen(&mut self) -> Result<(), String> {
+        let next_id = self.stream_id.fetch_add(1, Ordering::SeqCst) + 1;
+        // Drop the old stream first so the previous backend thread exits before opening the new device.
+        self.stream = None;
+        self.sink.stream_error.store(false, Ordering::SeqCst);
+
+        match Self::build_and_start_stream(&self.sink, Arc::clone(&self.stream_id), next_id) {
+            Ok(stream) => {
+                self.stream = Some(stream);
+                self.sink.device_available.store(true, Ordering::Release);
+                self.sink.audio_generation.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            Err(err) => {
+                self.sink.device_available.store(false, Ordering::Release);
+                self.sink.clear_buffer();
+                Err(err)
+            }
+        }
+    }
+
+    fn build_and_start_stream(
+        sink: &AudioSink,
+        stream_id_ref: Arc<AtomicU64>,
+        my_stream_id: u64,
+    ) -> Result<Stream, String> {
         let (device, chosen) = select_best_output_config()?;
         let device_name = device
             .name()
             .unwrap_or_else(|_| "Default Output Device".to_string());
         let sample_format = chosen.sample_format();
         let config: StreamConfig = chosen.into();
-        let sample_rate = config.sample_rate.0;
+        let sample_rate = config.sample_rate.0.max(8000);
         let channels = config.channels.max(1);
         let fmt_name = sample_format_label(sample_format);
         let output_format_label = format!(
@@ -313,24 +395,32 @@ impl AudioOutput {
             channels
         );
 
-        // ~1.5s stereo ring buffer with ~180 ms startup pre-buffer
-        let ring_capacity = (sample_rate as usize) * 2 * 3 / 2;
-        let prebuffer_samples = (sample_rate as usize * 2 * 18) / 100;
-        let ring = Arc::new(Mutex::new(AudioRing::new(ring_capacity, prebuffer_samples)));
-        let vis_ring = Arc::new(Mutex::new(VisRing::new(2048)));
-        // Default 1.00 = bit-transparent unity gain
-        let volume_bits = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
-        let muted = Arc::new(AtomicBool::new(false));
-        let paused = Arc::new(AtomicBool::new(false));
+        if let Ok(mut ring) = sink.ring.lock() {
+            ring.reset_for_sample_rate(sample_rate);
+        }
+        if let Ok(mut vis) = sink.vis_ring.lock() {
+            vis.clear();
+        }
+        sink.sample_rate.store(sample_rate, Ordering::Release);
+        if let Ok(mut label) = sink.output_format_label.lock() {
+            *label = output_format_label;
+        }
+        if let Ok(mut name) = sink.output_device_name.lock() {
+            *name = device_name;
+        }
 
-        let ring_cb = Arc::clone(&ring);
-        let vis_cb = Arc::clone(&vis_ring);
-        let vol_cb = Arc::clone(&volume_bits);
-        let muted_cb = Arc::clone(&muted);
-        let paused_cb = Arc::clone(&paused);
+        let ring_cb = Arc::clone(&sink.ring);
+        let vis_cb = Arc::clone(&sink.vis_ring);
+        let vol_cb = Arc::clone(&sink.volume_bits);
+        let muted_cb = Arc::clone(&sink.muted);
+        let paused_cb = Arc::clone(&sink.paused);
+        let ticks_cb = Arc::clone(&sink.callback_ticks);
 
-        let err_fn = |err| {
-            let _ = err;
+        let err_flag = Arc::clone(&sink.stream_error);
+        let err_fn = move |_err| {
+            if stream_id_ref.load(Ordering::Acquire) == my_stream_id {
+                err_flag.store(true, Ordering::Release);
+            }
         };
 
         let mut cb_state = CallbackState::new(sample_rate);
@@ -347,6 +437,7 @@ impl AudioOutput {
                         &vol_cb,
                         &muted_cb,
                         &paused_cb,
+                        &ticks_cb,
                         &mut cb_state,
                         |s, _| s,
                     );
@@ -365,6 +456,7 @@ impl AudioOutput {
                         &vol_cb,
                         &muted_cb,
                         &paused_cb,
+                        &ticks_cb,
                         &mut cb_state,
                         |s, _| s as f64,
                     );
@@ -383,6 +475,7 @@ impl AudioOutput {
                         &vol_cb,
                         &muted_cb,
                         &paused_cb,
+                        &ticks_cb,
                         &mut cb_state,
                         |s, _| (s.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32,
                     );
@@ -401,6 +494,7 @@ impl AudioOutput {
                         &vol_cb,
                         &muted_cb,
                         &paused_cb,
+                        &ticks_cb,
                         &mut cb_state,
                         |s, rng| {
                             // Lightweight TPDF dither (+/- 1 LSB) for 16-bit PCM transparency
@@ -424,6 +518,7 @@ impl AudioOutput {
                         &vol_cb,
                         &muted_cb,
                         &paused_cb,
+                        &ticks_cb,
                         &mut cb_state,
                         |s, _| ((s.clamp(-1.0, 1.0) as f64 * 0.5 + 0.5) * u32::MAX as f64) as u32,
                     );
@@ -442,6 +537,7 @@ impl AudioOutput {
                         &vol_cb,
                         &muted_cb,
                         &paused_cb,
+                        &ticks_cb,
                         &mut cb_state,
                         |s, rng| {
                             let dither = rng.tpdf_lsb() / 32768.0;
@@ -463,21 +559,114 @@ impl AudioOutput {
             .play()
             .map_err(|e| format!("Failed to start output stream: {e}"))?;
 
-        Ok(Self {
-            sink: Arc::new(AudioSink {
-                sample_rate,
-                output_format_label,
-                output_device_name: device_name,
-                ring,
-                vis_ring,
-                volume_bits,
-                muted,
-                paused,
-                active_session: Arc::new(AtomicU64::new(0)),
-                device_available: true,
-            }),
-            _stream: Some(stream),
-        })
+        Ok(stream)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryAction {
+    None,
+    ReopenAudio,
+    SystemWakeRecover,
+}
+
+/// Tracks audio callback liveness and wall-clock jumps to detect OS sleep/hibernation
+/// or invalidated audio devices (e.g. WASAPI `AUDCLNT_E_DEVICE_INVALIDATED`).
+pub struct OutputWatchdog {
+    last_cb_ticks: u64,
+    stalled_polls: u32,
+    had_audio_device: bool,
+    retry_cooldown_polls: u32,
+    retry_backoff_polls: u32,
+    last_wall_time: SystemTime,
+}
+
+impl OutputWatchdog {
+    const STALL_THRESHOLD_POLLS: u32 = 6;
+    const WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(10);
+    const INITIAL_RETRY_POLLS: u32 = 4;
+    const MAX_RETRY_POLLS: u32 = 12;
+
+    pub fn new(now_wall: SystemTime, device_available: bool, initial_cb_ticks: u64) -> Self {
+        Self {
+            last_cb_ticks: initial_cb_ticks,
+            stalled_polls: 0,
+            had_audio_device: device_available,
+            retry_cooldown_polls: 0,
+            retry_backoff_polls: Self::INITIAL_RETRY_POLLS,
+            last_wall_time: now_wall,
+        }
+    }
+
+    pub fn poll(
+        &mut self,
+        now_wall: SystemTime,
+        device_available: bool,
+        stream_error: bool,
+        cb_ticks: u64,
+        playback_active: bool,
+    ) -> RecoveryAction {
+        let wake_jump = now_wall
+            .duration_since(self.last_wall_time)
+            .map(|d| d >= Self::WAKE_JUMP_THRESHOLD)
+            .unwrap_or(false);
+        self.last_wall_time = now_wall;
+
+        if wake_jump {
+            self.stalled_polls = 0;
+            self.retry_cooldown_polls = 0;
+            self.retry_backoff_polls = Self::INITIAL_RETRY_POLLS;
+            return RecoveryAction::SystemWakeRecover;
+        }
+
+        if device_available {
+            self.had_audio_device = true;
+            self.retry_cooldown_polls = 0;
+            self.retry_backoff_polls = Self::INITIAL_RETRY_POLLS;
+
+            if stream_error {
+                self.stalled_polls = 0;
+                self.last_cb_ticks = cb_ticks;
+                return RecoveryAction::ReopenAudio;
+            }
+
+            if cb_ticks != self.last_cb_ticks {
+                self.last_cb_ticks = cb_ticks;
+                self.stalled_polls = 0;
+                return RecoveryAction::None;
+            }
+
+            self.stalled_polls += 1;
+            if self.stalled_polls >= Self::STALL_THRESHOLD_POLLS {
+                self.stalled_polls = 0;
+                return RecoveryAction::ReopenAudio;
+            }
+            RecoveryAction::None
+        } else {
+            if !self.had_audio_device && !playback_active {
+                return RecoveryAction::None;
+            }
+            if self.retry_cooldown_polls > 0 {
+                self.retry_cooldown_polls -= 1;
+                return RecoveryAction::None;
+            }
+            self.retry_cooldown_polls = self.retry_backoff_polls;
+            self.retry_backoff_polls = (self.retry_backoff_polls * 2).min(Self::MAX_RETRY_POLLS);
+            RecoveryAction::ReopenAudio
+        }
+    }
+
+    pub fn record_reopen_result(&mut self, ok: bool, cb_ticks: u64) {
+        self.last_cb_ticks = cb_ticks;
+        self.stalled_polls = 0;
+        if ok {
+            self.had_audio_device = true;
+            self.retry_cooldown_polls = 0;
+            self.retry_backoff_polls = Self::INITIAL_RETRY_POLLS;
+        } else {
+            self.retry_cooldown_polls = self.retry_backoff_polls;
+            self.retry_backoff_polls = (self.retry_backoff_polls * 2).min(Self::MAX_RETRY_POLLS);
+        }
     }
 }
 
@@ -648,9 +837,11 @@ fn fill_audio_callback<T: Copy>(
     volume_bits: &AtomicU32,
     muted: &AtomicBool,
     paused: &AtomicBool,
+    callback_ticks: &AtomicU64,
     state: &mut CallbackState,
     convert: fn(f32, &mut Xorshift32) -> T,
 ) {
+    callback_ticks.fetch_add(1, Ordering::Relaxed);
     let ch = device_channels.max(1);
     let frames = out.len() / ch;
     if frames == 0 {

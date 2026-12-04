@@ -3,7 +3,7 @@ use crate::audio::hls::{
     start_continuous_hls_feeder, ContinuousHlsFeed,
 };
 use crate::audio::icy::{open_icy_stream, IcyDemuxReader};
-use crate::audio::output::{AudioOutput, AudioSink, VisRing};
+use crate::audio::output::{AudioOutput, AudioSink, OutputWatchdog, RecoveryAction, VisRing};
 use crate::audio::playlist::{resolve_stream_source, ResolvedSource};
 use crate::audio::resampler::SincResampler;
 use crate::stations::Station;
@@ -11,7 +11,7 @@ use std::io::{self, Cursor, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use symphonia::core::audio::{SampleBuffer, SignalSpec};
 use symphonia::core::codecs::{
     CodecType, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP1,
@@ -51,6 +51,11 @@ pub enum PlayerEvent {
     StationNameDiscovered {
         url: String,
         name: String,
+    },
+    OutputDeviceChanged {
+        sample_rate: u32,
+        format_label: String,
+        device_name: String,
     },
     Error(String),
 }
@@ -101,62 +106,144 @@ impl PlayerHandle {
 
         thread::spawn(move || {
             // Keep `AudioOutput` (and its `!Send` cpal::Stream) pinned to this coordinator thread
-            let output = AudioOutput::new();
+            let mut output = AudioOutput::new();
             let sink = output.sink();
             let _ = init_tx.send(Arc::clone(&sink));
 
             let mut active_cancel: Option<Arc<AtomicBool>> = None;
+            let mut active_station: Option<Station> = None;
+            let mut needs_reconnect_on_resume = false;
+            let mut watchdog = OutputWatchdog::new(
+                SystemTime::now(),
+                sink.is_device_available(),
+                sink.callback_ticks(),
+            );
+            let mut last_health_check = Instant::now();
 
-            while let Ok(cmd) = cmd_rx.recv() {
-                match cmd {
-                    PlayerCommand::Play(station) => {
-                        if let Some(c) = active_cancel.take() {
-                            c.store(true, Ordering::Relaxed);
-                        }
-                        let session_id = sink.start_new_session();
-                        sink.clear_buffer();
-                        sink.set_paused(false);
+            let start_session = |station: Station, active_cancel: &mut Option<Arc<AtomicBool>>| {
+                if let Some(c) = active_cancel.take() {
+                    c.store(true, Ordering::Relaxed);
+                }
+                let session_id = sink.start_new_session();
+                sink.clear_buffer();
+                sink.set_paused(false);
 
-                        let cancel = Arc::new(AtomicBool::new(false));
-                        active_cancel = Some(Arc::clone(&cancel));
-                        let sink_clone = Arc::clone(&sink);
-                        let tx_clone = event_tx.clone();
-                        // Detach thread so switching stations is instantaneous even if a remote host hangs
-                        thread::spawn(move || {
-                            run_station_session(station, sink_clone, tx_clone, session_id, cancel);
-                        });
-                    }
-                    PlayerCommand::Stop => {
-                        if let Some(c) = active_cancel.take() {
-                            c.store(true, Ordering::Relaxed);
+                let cancel = Arc::new(AtomicBool::new(false));
+                *active_cancel = Some(Arc::clone(&cancel));
+                let sink_clone = Arc::clone(&sink);
+                let tx_clone = event_tx.clone();
+                // Detach thread so switching stations is instantaneous even if a remote host hangs
+                thread::spawn(move || {
+                    run_station_session(station, sink_clone, tx_clone, session_id, cancel);
+                });
+            };
+
+            let try_reopen = |output: &mut AudioOutput, watchdog: &mut OutputWatchdog| {
+                let ok = output.reopen().is_ok();
+                watchdog.record_reopen_result(ok, sink.callback_ticks());
+                if ok {
+                    let _ = event_tx.send(PlayerEvent::OutputDeviceChanged {
+                        sample_rate: sink.sample_rate(),
+                        format_label: sink.output_format_label(),
+                        device_name: sink.output_device_name(),
+                    });
+                }
+            };
+
+            loop {
+                match cmd_rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(cmd) => match cmd {
+                        PlayerCommand::Play(station) => {
+                            if !sink.is_device_available() || sink.has_stream_error() {
+                                try_reopen(&mut output, &mut watchdog);
+                            }
+                            active_station = Some(station.clone());
+                            needs_reconnect_on_resume = false;
+                            start_session(station, &mut active_cancel);
                         }
-                        sink.start_new_session();
-                        sink.clear_buffer();
-                        sink.set_paused(false);
-                        let _ = event_tx.send(PlayerEvent::StateChanged(PlaybackState::Stopped));
-                    }
-                    PlayerCommand::TogglePause => {
-                        let next = !sink.is_paused();
-                        sink.set_paused(next);
-                        let _ = event_tx.send(PlayerEvent::StateChanged(if next {
-                            PlaybackState::Paused
-                        } else {
-                            PlaybackState::Playing
-                        }));
-                    }
-                    PlayerCommand::SetVolume(v) => {
-                        sink.set_volume(v);
-                    }
-                    PlayerCommand::SetMute(m) => {
-                        sink.set_muted(m);
-                    }
-                    PlayerCommand::Shutdown => {
-                        if let Some(c) = active_cancel.take() {
-                            c.store(true, Ordering::Relaxed);
+                        PlayerCommand::Stop => {
+                            active_station = None;
+                            needs_reconnect_on_resume = false;
+                            if let Some(c) = active_cancel.take() {
+                                c.store(true, Ordering::Relaxed);
+                            }
+                            sink.start_new_session();
+                            sink.clear_buffer();
+                            sink.set_paused(false);
+                            let _ =
+                                event_tx.send(PlayerEvent::StateChanged(PlaybackState::Stopped));
                         }
-                        sink.start_new_session();
-                        sink.clear_buffer();
-                        break;
+                        PlayerCommand::TogglePause => {
+                            let next = !sink.is_paused();
+                            if !next {
+                                if !sink.is_device_available() || sink.has_stream_error() {
+                                    try_reopen(&mut output, &mut watchdog);
+                                }
+                                if needs_reconnect_on_resume {
+                                    needs_reconnect_on_resume = false;
+                                    if let Some(st) = active_station.clone() {
+                                        start_session(st, &mut active_cancel);
+                                    } else {
+                                        sink.set_paused(false);
+                                        let _ = event_tx.send(PlayerEvent::StateChanged(
+                                            PlaybackState::Playing,
+                                        ));
+                                    }
+                                } else {
+                                    sink.set_paused(false);
+                                    let _ = event_tx
+                                        .send(PlayerEvent::StateChanged(PlaybackState::Playing));
+                                }
+                            } else {
+                                sink.set_paused(true);
+                                let _ =
+                                    event_tx.send(PlayerEvent::StateChanged(PlaybackState::Paused));
+                            }
+                        }
+                        PlayerCommand::SetVolume(v) => {
+                            sink.set_volume(v);
+                        }
+                        PlayerCommand::SetMute(m) => {
+                            sink.set_muted(m);
+                        }
+                        PlayerCommand::Shutdown => {
+                            if let Some(c) = active_cancel.take() {
+                                c.store(true, Ordering::Relaxed);
+                            }
+                            sink.start_new_session();
+                            sink.clear_buffer();
+                            break;
+                        }
+                    },
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+
+                if last_health_check.elapsed() >= Duration::from_millis(250) {
+                    last_health_check = Instant::now();
+                    let playback_active = active_station.is_some() && !sink.is_paused();
+                    match watchdog.poll(
+                        SystemTime::now(),
+                        sink.is_device_available(),
+                        sink.has_stream_error(),
+                        sink.callback_ticks(),
+                        playback_active,
+                    ) {
+                        RecoveryAction::None => {}
+                        RecoveryAction::ReopenAudio => {
+                            try_reopen(&mut output, &mut watchdog);
+                        }
+                        RecoveryAction::SystemWakeRecover => {
+                            try_reopen(&mut output, &mut watchdog);
+                            if let Some(st) = active_station.clone() {
+                                if sink.is_paused() {
+                                    needs_reconnect_on_resume = true;
+                                } else {
+                                    needs_reconnect_on_resume = false;
+                                    start_session(st, &mut active_cancel);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -168,8 +255,8 @@ impl PlayerHandle {
             .unwrap_or_else(|_| AudioOutput::headless_fallback().sink());
         let vis_ring = Arc::clone(sink.vis_ring());
         let device_sample_rate = sink.sample_rate();
-        let output_format_label = sink.output_format_label.clone();
-        let output_device_name = sink.output_device_name.clone();
+        let output_format_label = sink.output_format_label();
+        let output_device_name = sink.output_device_name();
         let initial_vol = sink.volume();
         let volume_cache = Arc::new(Mutex::new(initial_vol));
         let muted_cache = Arc::new(AtomicBool::new(false));
@@ -296,7 +383,6 @@ fn run_station_session(
     session_id: u64,
     cancel: Arc<AtomicBool>,
 ) {
-    let agent = build_http_agent();
     let mut backoff_secs = 1_u64;
     let mut ever_connected = false;
 
@@ -304,6 +390,8 @@ fn run_station_session(
         if cancel.load(Ordering::Relaxed) {
             return;
         }
+
+        let agent = build_http_agent();
 
         send_if_active(
             &event_tx,
@@ -321,6 +409,8 @@ fn run_station_session(
         if cancel.load(Ordering::Relaxed) {
             return;
         }
+
+        output.clear_buffer();
 
         match res {
             Ok(()) => {
@@ -566,6 +656,7 @@ fn play_once(
                 let ContinuousHlsFeed {
                     reader,
                     hint_ext,
+                    stop,
                     feeder_handle,
                 } = start_continuous_hls_feeder(
                     agent.clone(),
@@ -591,7 +682,7 @@ fn play_once(
                     cancel,
                     &bytes_counter,
                 );
-                cancel.store(true, Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
                 let _ = feeder_handle.join();
                 res
             }
@@ -798,6 +889,10 @@ fn push_decoded_to_output(
     let sb = sample_buf.as_mut().unwrap();
     sb.copy_interleaved_ref(decoded);
     let src = sb.samples();
+    let target_rate = output.sample_rate();
+    if resampler.out_rate() != target_rate {
+        resampler.set_out_rate(target_rate);
+    }
     let stereo = resampler.convert_to_stereo(src, spec.rate, ch);
     output.push_samples_for_session(stereo, session_id, cancel);
     Some((spec.rate, ch as u16))

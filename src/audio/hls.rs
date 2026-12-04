@@ -195,18 +195,34 @@ struct PipeState {
 pub struct BytePipeReader {
     inner: Arc<BytePipeInner>,
     cancel: Arc<AtomicBool>,
+    local_stop: Arc<AtomicBool>,
     bytes_counter: Option<Arc<AtomicU64>>,
 }
 
 pub struct BytePipeWriter {
     inner: Arc<BytePipeInner>,
     cancel: Arc<AtomicBool>,
+    local_stop: Arc<AtomicBool>,
 }
 
 impl BytePipe {
     pub fn pair(
         capacity: usize,
         cancel: Arc<AtomicBool>,
+        bytes_counter: Option<Arc<AtomicU64>>,
+    ) -> (BytePipeWriter, BytePipeReader) {
+        Self::pair_with_stop(
+            capacity,
+            cancel,
+            Arc::new(AtomicBool::new(false)),
+            bytes_counter,
+        )
+    }
+
+    pub fn pair_with_stop(
+        capacity: usize,
+        cancel: Arc<AtomicBool>,
+        local_stop: Arc<AtomicBool>,
         bytes_counter: Option<Arc<AtomicU64>>,
     ) -> (BytePipeWriter, BytePipeReader) {
         let inner = Arc::new(BytePipeInner {
@@ -222,10 +238,12 @@ impl BytePipe {
             BytePipeWriter {
                 inner: Arc::clone(&inner),
                 cancel: Arc::clone(&cancel),
+                local_stop: Arc::clone(&local_stop),
             },
             BytePipeReader {
                 inner,
                 cancel,
+                local_stop,
                 bytes_counter,
             },
         )
@@ -236,7 +254,7 @@ impl BytePipeWriter {
     pub fn write_all_cancelable(&self, mut data: &[u8]) -> bool {
         let mut guard = self.inner.state.lock().unwrap();
         while !data.is_empty() {
-            if self.cancel.load(Ordering::Relaxed) || guard.closed {
+            if is_stopped(&self.cancel, &self.local_stop) || guard.closed {
                 return false;
             }
             let free = self.inner.capacity.saturating_sub(guard.buf.len());
@@ -272,6 +290,16 @@ impl Drop for BytePipeWriter {
     }
 }
 
+impl Drop for BytePipeReader {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.inner.state.lock() {
+            guard.closed = true;
+            self.inner.can_read.notify_all();
+            self.inner.can_write.notify_all();
+        }
+    }
+}
+
 impl Read for BytePipeReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
@@ -279,7 +307,7 @@ impl Read for BytePipeReader {
         }
         let mut guard = self.inner.state.lock().unwrap();
         loop {
-            if self.cancel.load(Ordering::Relaxed) {
+            if is_stopped(&self.cancel, &self.local_stop) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
             }
             if !guard.buf.is_empty() {
@@ -309,6 +337,7 @@ impl Read for BytePipeReader {
 pub struct ContinuousHlsFeed {
     pub reader: BytePipeReader,
     pub hint_ext: Option<String>,
+    pub stop: Arc<AtomicBool>,
     pub feeder_handle: thread::JoinHandle<()>,
 }
 
@@ -391,7 +420,14 @@ where
         None
     };
 
-    let (writer, reader) = BytePipe::pair(512 * 1024, Arc::clone(&cancel), Some(bytes_counter));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (writer, reader) = BytePipe::pair_with_stop(
+        512 * 1024,
+        Arc::clone(&cancel),
+        Arc::clone(&stop),
+        Some(bytes_counter),
+    );
+    let stop_thread = Arc::clone(&stop);
 
     let feeder_handle = thread::spawn(move || {
         let mut ts_demux = MpegTsAudioDemuxer::new();
@@ -400,31 +436,33 @@ where
         let mut playlist = initial_playlist;
         let mut last_title = String::new();
         let mut demux_out = Vec::with_capacity(64 * 1024);
+        let mut consecutive_fetch_errors = 0_u32;
+        let mut consecutive_empty_polls = 0_u32;
 
-        while !cancel.load(Ordering::Relaxed) {
+        while !is_stopped(&cancel, &stop_thread) {
             if !first_fetch {
                 match fetch_text(&agent, &media_url) {
                     Ok(txt) => {
+                        consecutive_fetch_errors = 0;
                         playlist = parse_hls_media_playlist(&txt, &media_url);
                     }
                     Err(_) => {
-                        sleep_cancelable(Duration::from_millis(1200), &cancel);
+                        consecutive_fetch_errors += 1;
+                        if consecutive_fetch_errors >= 5 {
+                            break;
+                        }
+                        sleep_cancelable_either(Duration::from_millis(1200), &cancel, &stop_thread);
                         continue;
                     }
                 }
             }
             first_fetch = false;
 
-            let start_idx = if last_seq.is_none() {
-                // Start near the live edge (last 2 segments if available)
-                playlist.segments.len().saturating_sub(2)
-            } else {
-                0
-            };
+            let start_idx = compute_live_edge_start_idx(&playlist, &mut last_seq);
 
             let mut downloaded_any = false;
             for seg in playlist.segments.iter().skip(start_idx) {
-                if cancel.load(Ordering::Relaxed) {
+                if is_stopped(&cancel, &stop_thread) {
                     break;
                 }
                 if let Some(prev) = last_seq {
@@ -476,13 +514,22 @@ where
                 break;
             }
 
+            if downloaded_any {
+                consecutive_empty_polls = 0;
+            } else {
+                consecutive_empty_polls += 1;
+                if consecutive_empty_polls >= 6 {
+                    break;
+                }
+            }
+
             let wait_ms = if downloaded_any {
                 ((playlist.target_duration * 0.45) * 1000.0) as u64
             } else {
                 ((playlist.target_duration * 0.35) * 1000.0) as u64
             }
             .clamp(500, 4000);
-            sleep_cancelable(Duration::from_millis(wait_ms), &cancel);
+            sleep_cancelable_either(Duration::from_millis(wait_ms), &cancel, &stop_thread);
         }
 
         writer.close();
@@ -491,6 +538,7 @@ where
     ContinuousHlsFeed {
         reader,
         hint_ext,
+        stop,
         feeder_handle,
     }
 }
@@ -516,6 +564,7 @@ where
     let mut cached_map_url: Option<String> = None;
     let mut cached_map_bytes: Vec<u8> = Vec::new();
     let mut last_title = String::new();
+    let mut consecutive_empty_polls = 0_u32;
 
     while !cancel.load(Ordering::Relaxed) {
         if !first_fetch {
@@ -524,12 +573,9 @@ where
         }
         first_fetch = false;
 
-        let start_idx = if last_seq.is_none() {
-            playlist.segments.len().saturating_sub(2)
-        } else {
-            0
-        };
+        let start_idx = compute_live_edge_start_idx(&playlist, &mut last_seq);
 
+        let mut downloaded_any = false;
         for seg in playlist.segments.iter().skip(start_idx) {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(());
@@ -554,6 +600,7 @@ where
             }
 
             let seg_bytes = fetch_bytes(agent, &seg.url)?;
+            downloaded_any = true;
             bytes_counter.fetch_add(seg_bytes.len() as u64, Ordering::Relaxed);
             last_seq = Some(seg.seq);
 
@@ -565,6 +612,14 @@ where
 
         if playlist.end_list {
             break;
+        }
+        if downloaded_any {
+            consecutive_empty_polls = 0;
+        } else {
+            consecutive_empty_polls += 1;
+            if consecutive_empty_polls >= 6 {
+                return Err("HLS playlist stalled".to_string());
+            }
         }
         let wait_ms = ((playlist.target_duration * 0.45) * 1000.0) as u64;
         sleep_cancelable(Duration::from_millis(wait_ms.clamp(500, 4000)), cancel);
@@ -601,6 +656,39 @@ pub fn fetch_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
         .read_to_end(&mut buf)
         .map_err(|e| format!("Failed reading segment ({url}): {e}"))?;
     Ok(buf)
+}
+
+fn compute_live_edge_start_idx(playlist: &HlsMediaPlaylist, last_seq: &mut Option<u64>) -> usize {
+    if let Some(prev) = *last_seq {
+        if playlist.segments.last().is_some_and(|s| s.seq < prev) {
+            *last_seq = None;
+        }
+    }
+    if let Some(prev) = *last_seq {
+        let newer_count = playlist.segments.iter().filter(|s| s.seq > prev).count();
+        if newer_count > 3 {
+            playlist.segments.len().saturating_sub(2)
+        } else {
+            0
+        }
+    } else {
+        playlist.segments.len().saturating_sub(2)
+    }
+}
+
+#[inline]
+fn is_stopped(cancel: &AtomicBool, stop: &AtomicBool) -> bool {
+    cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed)
+}
+
+fn sleep_cancelable_either(dur: Duration, cancel: &AtomicBool, stop: &AtomicBool) {
+    let mut elapsed = Duration::ZERO;
+    let step = Duration::from_millis(80);
+    while elapsed < dur && !is_stopped(cancel, stop) {
+        let s = step.min(dur - elapsed);
+        thread::sleep(s);
+        elapsed += s;
+    }
 }
 
 pub fn sleep_cancelable(dur: Duration, cancel: &AtomicBool) {

@@ -1,5 +1,5 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -94,8 +94,24 @@ fn open_legacy_shoutcast_v1(url: &str) -> Result<IcyStream, String> {
         (host_port, 80)
     };
 
-    let mut stream = TcpStream::connect((host, port))
-        .map_err(|e| format!("TCP connect to {host}:{port} failed: {e}"))?;
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolve for {host}:{port} failed: {e}"))?;
+    let mut last_err: Option<io::Error> = None;
+    let mut stream_opt: Option<TcpStream> = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(8)) {
+            Ok(s) => {
+                stream_opt = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut stream = stream_opt.ok_or_else(|| match last_err {
+        Some(e) => format!("TCP connect to {host}:{port} failed: {e}"),
+        None => format!("TCP connect to {host}:{port} failed: no addresses resolved"),
+    })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
 

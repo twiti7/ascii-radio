@@ -39,6 +39,19 @@ impl SincResampler {
         self.pos = TAPS as f64;
     }
 
+    pub fn out_rate(&self) -> u32 {
+        self.out_rate
+    }
+
+    pub fn set_out_rate(&mut self, out_rate: u32) {
+        let next = out_rate.max(8000);
+        if self.out_rate != next {
+            self.out_rate = next;
+            self.cached_in_rate = 0;
+            self.reset();
+        }
+    }
+
     /// Convert interleaved PCM `src` (`in_channels` at `in_rate`) to interleaved stereo `f32`
     /// at `self.out_rate`.
     pub fn convert_to_stereo(&mut self, src: &[f32], in_rate: u32, in_channels: usize) -> &[f32] {
