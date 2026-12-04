@@ -1,6 +1,6 @@
 [package]
 name = "ascii-radio"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT"
 description = "Lightweight cross-platform ASCII/Unicode console radio stream player (MP3, AAC, Shoutcast/Icecast, HLS M3U8, Ogg, FLAC)"
