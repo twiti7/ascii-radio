@@ -69,6 +69,11 @@ enum PlayerCommand {
     Shutdown,
 }
 
+struct TaggedEvent {
+    session_id: Option<u64>,
+    event: PlayerEvent,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProbeResult {
     pub codec: String,
@@ -82,14 +87,14 @@ pub struct ProbeResult {
 
 pub struct PlayerHandle {
     cmd_tx: mpsc::Sender<PlayerCommand>,
-    event_rx: mpsc::Receiver<PlayerEvent>,
+    event_rx: mpsc::Receiver<TaggedEvent>,
+    sink: Arc<AudioSink>,
     vis_ring: Arc<Mutex<VisRing>>,
     device_sample_rate: u32,
     output_format_label: String,
     output_device_name: String,
     volume: Arc<Mutex<f32>>,
     muted: Arc<AtomicBool>,
-    paused: Arc<AtomicBool>,
 }
 
 impl Default for PlayerHandle {
@@ -101,7 +106,7 @@ impl Default for PlayerHandle {
 impl PlayerHandle {
     pub fn new() -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<PlayerCommand>();
-        let (event_tx, event_rx) = mpsc::channel::<PlayerEvent>();
+        let (event_tx, event_rx) = mpsc::channel::<TaggedEvent>();
         let (init_tx, init_rx) = mpsc::sync_channel::<Arc<AudioSink>>(1);
 
         thread::spawn(move || {
@@ -112,7 +117,6 @@ impl PlayerHandle {
 
             let mut active_cancel: Option<Arc<AtomicBool>> = None;
             let mut active_station: Option<Station> = None;
-            let mut needs_reconnect_on_resume = false;
             let mut watchdog = OutputWatchdog::new(
                 SystemTime::now(),
                 sink.is_device_available(),
@@ -122,7 +126,7 @@ impl PlayerHandle {
 
             let start_session = |station: Station, active_cancel: &mut Option<Arc<AtomicBool>>| {
                 if let Some(c) = active_cancel.take() {
-                    c.store(true, Ordering::Relaxed);
+                    c.store(true, Ordering::Release);
                 }
                 let session_id = sink.start_new_session();
                 sink.clear_buffer();
@@ -142,10 +146,13 @@ impl PlayerHandle {
                 let ok = output.reopen().is_ok();
                 watchdog.record_reopen_result(ok, sink.callback_ticks());
                 if ok {
-                    let _ = event_tx.send(PlayerEvent::OutputDeviceChanged {
-                        sample_rate: sink.sample_rate(),
-                        format_label: sink.output_format_label(),
-                        device_name: sink.output_device_name(),
+                    let _ = event_tx.send(TaggedEvent {
+                        session_id: None,
+                        event: PlayerEvent::OutputDeviceChanged {
+                            sample_rate: sink.sample_rate(),
+                            format_label: sink.output_format_label(),
+                            device_name: sink.output_device_name(),
+                        },
                     });
                 }
             };
@@ -158,46 +165,45 @@ impl PlayerHandle {
                                 try_reopen(&mut output, &mut watchdog);
                             }
                             active_station = Some(station.clone());
-                            needs_reconnect_on_resume = false;
                             start_session(station, &mut active_cancel);
                         }
                         PlayerCommand::Stop => {
                             active_station = None;
-                            needs_reconnect_on_resume = false;
                             if let Some(c) = active_cancel.take() {
-                                c.store(true, Ordering::Relaxed);
+                                c.store(true, Ordering::Release);
                             }
                             sink.start_new_session();
                             sink.clear_buffer();
                             sink.set_paused(false);
-                            let _ =
-                                event_tx.send(PlayerEvent::StateChanged(PlaybackState::Stopped));
+                            let _ = event_tx.send(TaggedEvent {
+                                session_id: None,
+                                event: PlayerEvent::StateChanged(PlaybackState::Stopped),
+                            });
                         }
                         PlayerCommand::TogglePause => {
-                            let next = !sink.is_paused();
-                            if !next {
-                                if !sink.is_device_available() || sink.has_stream_error() {
-                                    try_reopen(&mut output, &mut watchdog);
-                                }
-                                if needs_reconnect_on_resume {
-                                    needs_reconnect_on_resume = false;
+                            if active_station.is_none() {
+                                sink.set_paused(false);
+                            } else {
+                                let next = !sink.is_paused();
+                                if next {
+                                    sink.set_paused(true);
+                                    if let Some(c) = active_cancel.take() {
+                                        c.store(true, Ordering::Release);
+                                    }
+                                    sink.start_new_session();
+                                    sink.clear_buffer();
+                                    let _ = event_tx.send(TaggedEvent {
+                                        session_id: None,
+                                        event: PlayerEvent::StateChanged(PlaybackState::Paused),
+                                    });
+                                } else {
+                                    if !sink.is_device_available() || sink.has_stream_error() {
+                                        try_reopen(&mut output, &mut watchdog);
+                                    }
                                     if let Some(st) = active_station.clone() {
                                         start_session(st, &mut active_cancel);
-                                    } else {
-                                        sink.set_paused(false);
-                                        let _ = event_tx.send(PlayerEvent::StateChanged(
-                                            PlaybackState::Playing,
-                                        ));
                                     }
-                                } else {
-                                    sink.set_paused(false);
-                                    let _ = event_tx
-                                        .send(PlayerEvent::StateChanged(PlaybackState::Playing));
                                 }
-                            } else {
-                                sink.set_paused(true);
-                                let _ =
-                                    event_tx.send(PlayerEvent::StateChanged(PlaybackState::Paused));
                             }
                         }
                         PlayerCommand::SetVolume(v) => {
@@ -208,7 +214,7 @@ impl PlayerHandle {
                         }
                         PlayerCommand::Shutdown => {
                             if let Some(c) = active_cancel.take() {
-                                c.store(true, Ordering::Relaxed);
+                                c.store(true, Ordering::Release);
                             }
                             sink.start_new_session();
                             sink.clear_buffer();
@@ -235,11 +241,8 @@ impl PlayerHandle {
                         }
                         RecoveryAction::SystemWakeRecover => {
                             try_reopen(&mut output, &mut watchdog);
-                            if let Some(st) = active_station.clone() {
-                                if sink.is_paused() {
-                                    needs_reconnect_on_resume = true;
-                                } else {
-                                    needs_reconnect_on_resume = false;
+                            if !sink.is_paused() {
+                                if let Some(st) = active_station.clone() {
                                     start_session(st, &mut active_cancel);
                                 }
                             }
@@ -260,34 +263,29 @@ impl PlayerHandle {
         let initial_vol = sink.volume();
         let volume_cache = Arc::new(Mutex::new(initial_vol));
         let muted_cache = Arc::new(AtomicBool::new(false));
-        let paused_cache = Arc::new(AtomicBool::new(false));
 
         Self {
             cmd_tx,
             event_rx,
+            sink,
             vis_ring,
             device_sample_rate,
             output_format_label,
             output_device_name,
             volume: volume_cache,
             muted: muted_cache,
-            paused: paused_cache,
         }
     }
 
     pub fn play(&self, station: Station) {
-        self.paused.store(false, Ordering::Relaxed);
         let _ = self.cmd_tx.send(PlayerCommand::Play(station));
     }
 
     pub fn stop(&self) {
-        self.paused.store(false, Ordering::Relaxed);
         let _ = self.cmd_tx.send(PlayerCommand::Stop);
     }
 
     pub fn toggle_pause(&self) {
-        let next = !self.paused.load(Ordering::Relaxed);
-        self.paused.store(next, Ordering::Relaxed);
         let _ = self.cmd_tx.send(PlayerCommand::TogglePause);
     }
 
@@ -339,7 +337,23 @@ impl PlayerHandle {
     }
 
     pub fn try_recv_event(&self) -> Option<PlayerEvent> {
-        self.event_rx.try_recv().ok()
+        loop {
+            match self.event_rx.try_recv() {
+                Ok(TaggedEvent {
+                    session_id: Some(sid),
+                    event,
+                }) => {
+                    if sid == self.sink.active_session() {
+                        return Some(event);
+                    }
+                }
+                Ok(TaggedEvent {
+                    session_id: None,
+                    event,
+                }) => return Some(event),
+                Err(_) => return None,
+            }
+        }
     }
 
     pub fn shutdown(&self) {
@@ -370,16 +384,24 @@ fn build_http_agent() -> ureq::Agent {
 }
 
 #[inline]
-fn send_if_active(tx: &mpsc::Sender<PlayerEvent>, cancel: &AtomicBool, event: PlayerEvent) {
-    if !cancel.load(Ordering::Relaxed) {
-        let _ = tx.send(event);
+fn send_if_active(
+    tx: &mpsc::Sender<TaggedEvent>,
+    cancel: &AtomicBool,
+    session_id: u64,
+    event: PlayerEvent,
+) {
+    if !cancel.load(Ordering::Acquire) {
+        let _ = tx.send(TaggedEvent {
+            session_id: Some(session_id),
+            event,
+        });
     }
 }
 
 fn run_station_session(
     station: Station,
     output: Arc<AudioSink>,
-    event_tx: mpsc::Sender<PlayerEvent>,
+    event_tx: mpsc::Sender<TaggedEvent>,
     session_id: u64,
     cancel: Arc<AtomicBool>,
 ) {
@@ -396,6 +418,7 @@ fn run_station_session(
         send_if_active(
             &event_tx,
             &cancel,
+            session_id,
             PlayerEvent::StateChanged(if ever_connected {
                 PlaybackState::Reconnecting
             } else {
@@ -419,7 +442,7 @@ fn run_station_session(
                 backoff_secs = 1;
             }
             Err(err) => {
-                send_if_active(&event_tx, &cancel, PlayerEvent::Error(err));
+                send_if_active(&event_tx, &cancel, session_id, PlayerEvent::Error(err));
                 if session_start.elapsed() > Duration::from_secs(20) {
                     backoff_secs = 1;
                     ever_connected = true;
@@ -430,6 +453,7 @@ fn run_station_session(
         send_if_active(
             &event_tx,
             &cancel,
+            session_id,
             PlayerEvent::StateChanged(PlaybackState::Reconnecting),
         );
         sleep_cancelable(Duration::from_secs(backoff_secs), &cancel);
@@ -441,7 +465,7 @@ fn play_once(
     agent: &ureq::Agent,
     station: &Station,
     output: &AudioSink,
-    event_tx: &mpsc::Sender<PlayerEvent>,
+    event_tx: &mpsc::Sender<TaggedEvent>,
     session_id: u64,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
@@ -454,7 +478,7 @@ fn play_once(
     match resolved {
         ResolvedSource::DirectStream { url, title_hint } => {
             if let Some(t) = title_hint {
-                send_if_active(event_tx, cancel, PlayerEvent::TrackTitle(t));
+                send_if_active(event_tx, cancel, session_id, PlayerEvent::TrackTitle(t));
             }
 
             let icy = open_icy_stream(agent, &url, cancel)?;
@@ -462,6 +486,7 @@ fn play_once(
                 send_if_active(
                     event_tx,
                     cancel,
+                    session_id,
                     PlayerEvent::StationNameDiscovered {
                         url: station.url.clone(),
                         name: name.clone(),
@@ -471,6 +496,7 @@ fn play_once(
             send_if_active(
                 event_tx,
                 cancel,
+                session_id,
                 PlayerEvent::Metadata {
                     icy_genre: icy.headers.genre.clone(),
                     icy_br: icy.headers.bitrate_kbps,
@@ -486,7 +512,12 @@ fn play_once(
                 Arc::clone(cancel),
                 Some(Arc::clone(&bytes_counter)),
                 move |title| {
-                    send_if_active(&tx_title, &cancel_title, PlayerEvent::TrackTitle(title));
+                    send_if_active(
+                        &tx_title,
+                        &cancel_title,
+                        session_id,
+                        PlayerEvent::TrackTitle(title),
+                    );
                 },
             );
 
@@ -518,7 +549,12 @@ fn play_once(
                     cancel,
                     &bytes_counter,
                     move |title| {
-                        send_if_active(&tx_title, &cancel_title, PlayerEvent::TrackTitle(title));
+                        send_if_active(
+                            &tx_title,
+                            &cancel_title,
+                            session_id,
+                            PlayerEvent::TrackTitle(title),
+                        );
                     },
                     |chunk| {
                         if cancel.load(Ordering::Relaxed) {
@@ -558,6 +594,7 @@ fn play_once(
                             send_if_active(
                                 event_tx,
                                 cancel,
+                                session_id,
                                 PlayerEvent::AudioInfo {
                                     codec: init_codec.clone(),
                                     sample_rate: sr,
@@ -567,6 +604,7 @@ fn play_once(
                             send_if_active(
                                 event_tx,
                                 cancel,
+                                session_id,
                                 PlayerEvent::StateChanged(if output.is_paused() {
                                     PlaybackState::Paused
                                 } else {
@@ -624,6 +662,7 @@ fn play_once(
                                         send_if_active(
                                             event_tx,
                                             cancel,
+                                            session_id,
                                             PlayerEvent::AudioInfo {
                                                 codec: actual_codec,
                                                 sample_rate: actual_sr,
@@ -641,7 +680,12 @@ fn play_once(
                             let secs = last_br_check.elapsed().as_secs_f64();
                             if secs > 0.0 && delta > 0 {
                                 let kbps = ((delta as f64 * 8.0) / secs / 1000.0).round() as u32;
-                                send_if_active(event_tx, cancel, PlayerEvent::BitrateUpdate(kbps));
+                                send_if_active(
+                                    event_tx,
+                                    cancel,
+                                    session_id,
+                                    PlayerEvent::BitrateUpdate(kbps),
+                                );
                             }
                             last_bytes = cur;
                             last_br_check = Instant::now();
@@ -665,7 +709,12 @@ fn play_once(
                     Arc::clone(cancel),
                     Arc::clone(&bytes_counter),
                     move |title| {
-                        send_if_active(&tx_title, &cancel_title, PlayerEvent::TrackTitle(title));
+                        send_if_active(
+                            &tx_title,
+                            &cancel_title,
+                            session_id,
+                            PlayerEvent::TrackTitle(title),
+                        );
                     },
                 );
                 let mut hint = Hint::new();
@@ -694,7 +743,7 @@ fn decode_continuous_stream(
     reader: Box<dyn Read + Send>,
     hint: Hint,
     output: &AudioSink,
-    event_tx: &mpsc::Sender<PlayerEvent>,
+    event_tx: &mpsc::Sender<TaggedEvent>,
     session_id: u64,
     cancel: &Arc<AtomicBool>,
     bytes_counter: &AtomicU64,
@@ -752,6 +801,7 @@ fn decode_continuous_stream(
     send_if_active(
         event_tx,
         cancel,
+        session_id,
         PlayerEvent::AudioInfo {
             codec: codec_name,
             sample_rate,
@@ -761,6 +811,7 @@ fn decode_continuous_stream(
     send_if_active(
         event_tx,
         cancel,
+        session_id,
         PlayerEvent::StateChanged(if output.is_paused() {
             PlaybackState::Paused
         } else {
@@ -826,6 +877,7 @@ fn decode_continuous_stream(
                         send_if_active(
                             event_tx,
                             cancel,
+                            session_id,
                             PlayerEvent::AudioInfo {
                                 codec: actual_codec,
                                 sample_rate: actual_sr,
@@ -853,7 +905,12 @@ fn decode_continuous_stream(
             let secs = last_br_check.elapsed().as_secs_f64();
             if secs > 0.0 && delta > 0 {
                 let kbps = ((delta as f64 * 8.0) / secs / 1000.0).round() as u32;
-                send_if_active(event_tx, cancel, PlayerEvent::BitrateUpdate(kbps));
+                send_if_active(
+                    event_tx,
+                    cancel,
+                    session_id,
+                    PlayerEvent::BitrateUpdate(kbps),
+                );
             }
             last_bytes = cur;
             last_br_check = Instant::now();

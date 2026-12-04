@@ -228,6 +228,10 @@ impl AudioSink {
         self.active_session.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    pub fn active_session(&self) -> u64 {
+        self.active_session.load(Ordering::Acquire)
+    }
+
     pub fn clear_buffer(&self) {
         if let Ok(mut ring) = self.ring.lock() {
             ring.clear();
