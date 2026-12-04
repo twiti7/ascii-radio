@@ -112,7 +112,6 @@ impl PlayerHandle {
 
             let mut active_cancel: Option<Arc<AtomicBool>> = None;
             let mut active_station: Option<Station> = None;
-            let mut needs_reconnect_on_resume = false;
             let mut watchdog = OutputWatchdog::new(
                 SystemTime::now(),
                 sink.is_device_available(),
@@ -158,12 +157,10 @@ impl PlayerHandle {
                                 try_reopen(&mut output, &mut watchdog);
                             }
                             active_station = Some(station.clone());
-                            needs_reconnect_on_resume = false;
                             start_session(station, &mut active_cancel);
                         }
                         PlayerCommand::Stop => {
                             active_station = None;
-                            needs_reconnect_on_resume = false;
                             if let Some(c) = active_cancel.take() {
                                 c.store(true, Ordering::Relaxed);
                             }
@@ -174,30 +171,27 @@ impl PlayerHandle {
                                 event_tx.send(PlayerEvent::StateChanged(PlaybackState::Stopped));
                         }
                         PlayerCommand::TogglePause => {
-                            let next = !sink.is_paused();
-                            if !next {
-                                if !sink.is_device_available() || sink.has_stream_error() {
-                                    try_reopen(&mut output, &mut watchdog);
-                                }
-                                if needs_reconnect_on_resume {
-                                    needs_reconnect_on_resume = false;
+                            if active_station.is_none() {
+                                sink.set_paused(false);
+                            } else {
+                                let next = !sink.is_paused();
+                                if next {
+                                    sink.set_paused(true);
+                                    if let Some(c) = active_cancel.take() {
+                                        c.store(true, Ordering::Relaxed);
+                                    }
+                                    sink.start_new_session();
+                                    sink.clear_buffer();
+                                    let _ = event_tx
+                                        .send(PlayerEvent::StateChanged(PlaybackState::Paused));
+                                } else {
+                                    if !sink.is_device_available() || sink.has_stream_error() {
+                                        try_reopen(&mut output, &mut watchdog);
+                                    }
                                     if let Some(st) = active_station.clone() {
                                         start_session(st, &mut active_cancel);
-                                    } else {
-                                        sink.set_paused(false);
-                                        let _ = event_tx.send(PlayerEvent::StateChanged(
-                                            PlaybackState::Playing,
-                                        ));
                                     }
-                                } else {
-                                    sink.set_paused(false);
-                                    let _ = event_tx
-                                        .send(PlayerEvent::StateChanged(PlaybackState::Playing));
                                 }
-                            } else {
-                                sink.set_paused(true);
-                                let _ =
-                                    event_tx.send(PlayerEvent::StateChanged(PlaybackState::Paused));
                             }
                         }
                         PlayerCommand::SetVolume(v) => {
@@ -235,11 +229,8 @@ impl PlayerHandle {
                         }
                         RecoveryAction::SystemWakeRecover => {
                             try_reopen(&mut output, &mut watchdog);
-                            if let Some(st) = active_station.clone() {
-                                if sink.is_paused() {
-                                    needs_reconnect_on_resume = true;
-                                } else {
-                                    needs_reconnect_on_resume = false;
+                            if !sink.is_paused() {
+                                if let Some(st) = active_station.clone() {
                                     start_session(st, &mut active_cancel);
                                 }
                             }
