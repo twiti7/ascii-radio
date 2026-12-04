@@ -2,18 +2,24 @@ use ascii_radio::audio::aac::{
     build_audio_specific_config, get_codec_registry, get_probe_registry,
 };
 use ascii_radio::audio::analyzer::{AudioAnalyzer, FFT_SIZE};
-use ascii_radio::audio::hls::{parse_hls_media_playlist, select_hls_variant, strip_leading_id3v2};
+use ascii_radio::audio::hls::{
+    parse_hls_media_playlist, select_hls_variant, strip_leading_id3v2, BytePipe,
+};
 use ascii_radio::audio::icy::IcyDemuxReader;
 use ascii_radio::audio::mpegts::MpegTsAudioDemuxer;
-use ascii_radio::audio::output::{perceptual_gain, soft_limit, VisRing};
+use ascii_radio::audio::output::{
+    perceptual_gain, soft_limit, AudioRing, OutputWatchdog, RecoveryAction, VisRing,
+};
 use ascii_radio::audio::playlist::{
     is_hls_content, parse_plain_m3u, parse_pls, parse_xspf, resolve_relative_url,
 };
 use ascii_radio::audio::resampler::SincResampler;
 use std::f32::consts::PI;
 use std::io::{Cursor, Read};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime};
 
 #[test]
 fn test_fft_sine_detection_and_decay() {
@@ -390,4 +396,145 @@ fn test_adts_mpeg2_fff9_probe_and_packet() {
 
     let pkt = probed.format.next_packet().unwrap();
     assert_eq!(pkt.buf(), payload.as_slice());
+}
+
+#[test]
+fn test_audio_ring_reset_for_sample_rate() {
+    let mut ring = AudioRing::new(4096, 16);
+    let input = vec![0.25_f32; 20];
+    assert_eq!(ring.push_slice(&input), 20);
+    assert_eq!(ring.len(), 20);
+
+    let mut out = [0.0_f32; 8];
+    assert_eq!(ring.pop_slice(&mut out), 8);
+    assert_eq!(ring.len(), 12);
+
+    ring.reset_for_sample_rate(96_000);
+    assert!(ring.is_empty());
+    assert_eq!(ring.len(), 0);
+    // Below new prebuffer threshold, pop_slice must yield 0 until primed again
+    assert_eq!(ring.push_slice(&[0.5_f32; 16]), 16);
+    assert_eq!(ring.pop_slice(&mut out), 0);
+}
+
+#[test]
+fn test_sinc_resampler_dynamic_out_rate_change() {
+    let mut resampler = SincResampler::new(48_000);
+    assert_eq!(resampler.out_rate(), 48_000);
+
+    resampler.set_out_rate(44_100);
+    assert_eq!(resampler.out_rate(), 44_100);
+
+    let src: Vec<f32> = (0..128).map(|i| ((i as f32 * 0.17).sin()) * 0.6).collect();
+    let out = resampler.convert_to_stereo(&src, 44_100, 2);
+    assert_eq!(out, src.as_slice());
+}
+
+#[test]
+fn test_output_watchdog_error_stall_wake_and_backoff() {
+    let mut now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let mut wd = OutputWatchdog::new(now, true, 10);
+
+    // 1. Advancing callback ticks keeps watchdog healthy
+    now += Duration::from_millis(250);
+    assert_eq!(wd.poll(now, true, false, 11, true), RecoveryAction::None);
+
+    // 2. Driver stream error triggers immediate reopen
+    now += Duration::from_millis(250);
+    assert_eq!(
+        wd.poll(now, true, true, 11, true),
+        RecoveryAction::ReopenAudio
+    );
+    wd.record_reopen_result(true, 12);
+
+    // 3. Stalled callbacks for 6 consecutive polls triggers reopen
+    for _ in 0..5 {
+        now += Duration::from_millis(250);
+        assert_eq!(wd.poll(now, true, false, 12, true), RecoveryAction::None);
+    }
+    now += Duration::from_millis(250);
+    assert_eq!(
+        wd.poll(now, true, false, 12, true),
+        RecoveryAction::ReopenAudio
+    );
+    wd.record_reopen_result(true, 13);
+
+    // 4. Wall-clock jump >= 10s detects sleep/hibernation wake
+    now += Duration::from_secs(30);
+    assert_eq!(
+        wd.poll(now, true, false, 13, true),
+        RecoveryAction::SystemWakeRecover
+    );
+
+    // 5. Backward clock jump must not trigger wake recovery
+    now -= Duration::from_secs(25);
+    assert_eq!(wd.poll(now, true, false, 14, true), RecoveryAction::None);
+
+    // 6. Failed reopen backoff when device is temporarily unavailable
+    wd.record_reopen_result(false, 14);
+    for _ in 0..4 {
+        now += Duration::from_millis(250);
+        assert_eq!(wd.poll(now, false, false, 14, true), RecoveryAction::None);
+    }
+    now += Duration::from_millis(250);
+    assert_eq!(
+        wd.poll(now, false, false, 14, true),
+        RecoveryAction::ReopenAudio
+    );
+
+    // 7. Idle headless system without prior audio device does not spin reopening
+    let idle_wd_time = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000);
+    let mut idle_wd = OutputWatchdog::new(idle_wd_time, false, 0);
+    assert_eq!(
+        idle_wd.poll(
+            idle_wd_time + Duration::from_millis(250),
+            false,
+            false,
+            0,
+            false
+        ),
+        RecoveryAction::None
+    );
+}
+
+#[test]
+fn test_byte_pipe_stop_and_reader_drop_do_not_cancel_session() {
+    // 1. Dropping BytePipeReader unblocks a full writer without toggling session cancel
+    let session_cancel = Arc::new(AtomicBool::new(false));
+    let local_stop = Arc::new(AtomicBool::new(false));
+    let (writer, reader) = BytePipe::pair_with_stop(
+        8,
+        Arc::clone(&session_cancel),
+        Arc::clone(&local_stop),
+        None,
+    );
+
+    let writer_handle = thread::spawn(move || writer.write_all_cancelable(&[1u8; 64]));
+    thread::sleep(Duration::from_millis(50));
+    drop(reader);
+
+    let completed = writer_handle.join().unwrap();
+    assert!(!completed);
+    assert!(!session_cancel.load(Ordering::Relaxed));
+
+    // 2. Setting local_stop interrupts reader without cancelling the outer session
+    let session_cancel2 = Arc::new(AtomicBool::new(false));
+    let local_stop2 = Arc::new(AtomicBool::new(false));
+    let (_writer2, mut reader2) = BytePipe::pair_with_stop(
+        64,
+        Arc::clone(&session_cancel2),
+        Arc::clone(&local_stop2),
+        None,
+    );
+    let stop_trigger = Arc::clone(&local_stop2);
+    let trigger_handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        stop_trigger.store(true, Ordering::Relaxed);
+    });
+
+    let mut buf = [0u8; 16];
+    let err = reader2.read(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    trigger_handle.join().unwrap();
+    assert!(!session_cancel2.load(Ordering::Relaxed));
 }

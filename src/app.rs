@@ -46,6 +46,7 @@ pub struct App {
     sample_rate: u32,
     channels: u16,
     bitrate_kbps: Option<u32>,
+    output_format_label: String,
     play_started_at: Option<Instant>,
     accumulated_secs: u64,
     last_error: Option<String>,
@@ -115,6 +116,7 @@ impl App {
 
         let theme_kind = store.settings.theme;
         let last_station_url = store.settings.last_station_url.clone();
+        let output_format_label = player.output_format_label().to_string();
 
         let mut app = Self {
             store,
@@ -133,6 +135,7 @@ impl App {
             sample_rate: 44_100,
             channels: 2,
             bitrate_kbps: None,
+            output_format_label,
             play_started_at: None,
             accumulated_secs: 0,
             last_error: None,
@@ -212,7 +215,7 @@ impl App {
                     sample_rate: self.sample_rate,
                     channels: self.channels,
                     bitrate_kbps: self.bitrate_kbps,
-                    output_format_label: self.player.output_format_label(),
+                    output_format_label: &self.output_format_label,
                     elapsed_secs,
                     volume: self.player.volume(),
                     muted: self.player.is_muted(),
@@ -339,6 +342,14 @@ impl App {
                             self.auto_named_urls.retain(|u| u != &url);
                         }
                     }
+                }
+                PlayerEvent::OutputDeviceChanged {
+                    sample_rate,
+                    format_label,
+                    ..
+                } => {
+                    self.output_format_label = format_label;
+                    self.analyzer.set_sample_rate(sample_rate);
                 }
                 PlayerEvent::Error(err) => {
                     self.last_error = Some(err);
