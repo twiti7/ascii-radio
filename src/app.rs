@@ -307,6 +307,14 @@ impl App {
                         self.play_started_at = Some(Instant::now());
                         self.last_error = None;
                     }
+                    if new_state == PlaybackState::Paused {
+                        self.last_error = None;
+                    } else if self.state == PlaybackState::Paused
+                        && new_state == PlaybackState::Buffering
+                    {
+                        self.track_title.clear();
+                        self.last_error = None;
+                    }
                     self.state = new_state;
                 }
                 PlayerEvent::Metadata { icy_genre, icy_br } => {

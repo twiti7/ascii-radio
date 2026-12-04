@@ -18,7 +18,7 @@ use ascii_radio::audio::resampler::SincResampler;
 use ascii_radio::stations::Station;
 use std::f32::consts::PI;
 use std::io::{Cursor, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -589,6 +589,36 @@ fn wait_for_state(
     panic!("Timed out waiting for {target:?}; observed states: {seen:?}");
 }
 
+struct TestServerGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for TestServerGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn read_http_request_headers(stream: &mut TcpStream) {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 512];
+    while buf.len() < 4096 {
+        match stream.read(&mut tmp) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn test_pause_disconnects_and_resume_reconnects_live() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -614,8 +644,7 @@ fn test_pause_disconnects_and_resume_reconnects_live() {
                     conn_threads.push(thread::spawn(move || {
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-                        let mut req_buf = [0u8; 1024];
-                        let _ = stream.read(&mut req_buf);
+                        read_http_request_headers(&mut stream);
 
                         let http_hdr = b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nConnection: close\r\n\r\n";
                         if stream.write_all(http_hdr).is_ok()
@@ -643,6 +672,10 @@ fn test_pause_disconnects_and_resume_reconnects_live() {
             let _ = h.join();
         }
     });
+    let _server_guard = TestServerGuard {
+        stop: Arc::clone(&stop_server),
+        handle: Some(server_handle),
+    };
 
     let player = PlayerHandle::new();
     let station = Station {
@@ -692,6 +725,87 @@ fn test_pause_disconnects_and_resume_reconnects_live() {
     );
 
     player.shutdown();
-    stop_server.store(true, Ordering::SeqCst);
-    server_handle.join().unwrap();
+}
+
+#[test]
+fn test_pause_during_buffering_drops_stale_session_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let accepted = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop_server);
+    let accepted_srv = Arc::clone(&accepted);
+
+    let server_handle = thread::spawn(move || {
+        let mut conn_threads = Vec::new();
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    accepted_srv.store(true, Ordering::SeqCst);
+                    conn_threads.push(thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        read_http_request_headers(&mut stream);
+                        thread::sleep(Duration::from_millis(250));
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n",
+                        );
+                    }));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        for h in conn_threads {
+            let _ = h.join();
+        }
+    });
+    let _server_guard = TestServerGuard {
+        stop: Arc::clone(&stop_server),
+        handle: Some(server_handle),
+    };
+
+    let player = PlayerHandle::new();
+    let station = Station {
+        name: "Slow Buffering WAV".to_string(),
+        url: format!("http://{addr}/slow.wav"),
+        country: String::new(),
+        genre: String::new(),
+        format: "WAV".to_string(),
+        favorite: false,
+    };
+
+    player.play(station);
+    wait_for_state(&player, PlaybackState::Buffering, Duration::from_secs(5));
+
+    let accept_deadline = Instant::now() + Duration::from_secs(3);
+    while !accepted.load(Ordering::SeqCst) && Instant::now() < accept_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        accepted.load(Ordering::SeqCst),
+        "Server should accept connection"
+    );
+
+    player.toggle_pause();
+    wait_for_state(&player, PlaybackState::Paused, Duration::from_secs(5));
+
+    // Wait past the server's delayed 503 response & close
+    thread::sleep(Duration::from_millis(350));
+
+    let mut post_pause_events = Vec::new();
+    while let Some(ev) = player.try_recv_event() {
+        if matches!(ev, PlayerEvent::StateChanged(_) | PlayerEvent::Error(_)) {
+            post_pause_events.push(ev);
+        }
+    }
+    assert!(
+        post_pause_events.is_empty(),
+        "Expected no stale StateChanged/Error events after pause, got {post_pause_events:?}"
+    );
+
+    player.shutdown();
 }
