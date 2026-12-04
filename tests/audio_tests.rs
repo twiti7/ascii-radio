@@ -2,6 +2,7 @@ use ascii_radio::audio::aac::{
     build_audio_specific_config, get_codec_registry, get_probe_registry,
 };
 use ascii_radio::audio::analyzer::{AudioAnalyzer, FFT_SIZE};
+use ascii_radio::audio::engine::{PlaybackState, PlayerEvent, PlayerHandle};
 use ascii_radio::audio::hls::{
     parse_hls_media_playlist, select_hls_variant, strip_leading_id3v2, BytePipe,
 };
@@ -14,12 +15,14 @@ use ascii_radio::audio::playlist::{
     is_hls_content, parse_plain_m3u, parse_pls, parse_xspf, resolve_relative_url,
 };
 use ascii_radio::audio::resampler::SincResampler;
+use ascii_radio::stations::Station;
 use std::f32::consts::PI;
-use std::io::{Cursor, Read};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{Cursor, Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 #[test]
 fn test_fft_sine_detection_and_decay() {
@@ -537,4 +540,158 @@ fn test_byte_pipe_stop_and_reader_drop_do_not_cancel_session() {
     assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
     trigger_handle.join().unwrap();
     assert!(!session_cancel2.load(Ordering::Relaxed));
+}
+
+fn build_streaming_wav_header() -> [u8; 44] {
+    let data_size: u32 = 0x7FFF_F000;
+    let riff_size: u32 = data_size + 36;
+    let sample_rate: u32 = 44_100;
+    let channels: u16 = 2;
+    let bits_per_sample: u16 = 16;
+    let block_align: u16 = channels * (bits_per_sample / 8);
+    let byte_rate: u32 = sample_rate * block_align as u32;
+
+    let mut hdr = [0u8; 44];
+    hdr[0..4].copy_from_slice(b"RIFF");
+    hdr[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    hdr[8..12].copy_from_slice(b"WAVE");
+    hdr[12..16].copy_from_slice(b"fmt ");
+    hdr[16..20].copy_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    hdr[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM format
+    hdr[22..24].copy_from_slice(&channels.to_le_bytes());
+    hdr[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    hdr[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    hdr[32..34].copy_from_slice(&block_align.to_le_bytes());
+    hdr[34..36].copy_from_slice(&bits_per_sample.to_le_bytes());
+    hdr[36..40].copy_from_slice(b"data");
+    hdr[40..44].copy_from_slice(&data_size.to_le_bytes());
+    hdr
+}
+
+fn wait_for_state(
+    player: &PlayerHandle,
+    target: PlaybackState,
+    timeout: Duration,
+) -> Vec<PlaybackState> {
+    let deadline = Instant::now() + timeout;
+    let mut seen = Vec::new();
+    while Instant::now() < deadline {
+        while let Some(ev) = player.try_recv_event() {
+            if let PlayerEvent::StateChanged(st) = ev {
+                seen.push(st);
+                if st == target {
+                    return seen;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    panic!("Timed out waiting for {target:?}; observed states: {seen:?}");
+}
+
+#[test]
+fn test_pause_disconnects_and_resume_reconnects_live() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let disconnects = Arc::new(AtomicUsize::new(0));
+
+    let stop_srv = Arc::clone(&stop_server);
+    let conns_srv = Arc::clone(&connections);
+    let discs_srv = Arc::clone(&disconnects);
+
+    let server_handle = thread::spawn(move || {
+        let mut conn_threads = Vec::new();
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    conns_srv.fetch_add(1, Ordering::SeqCst);
+                    let stop_conn = Arc::clone(&stop_srv);
+                    let discs_conn = Arc::clone(&discs_srv);
+                    conn_threads.push(thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                        let mut req_buf = [0u8; 1024];
+                        let _ = stream.read(&mut req_buf);
+
+                        let http_hdr = b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nConnection: close\r\n\r\n";
+                        if stream.write_all(http_hdr).is_ok()
+                            && stream.write_all(&build_streaming_wav_header()).is_ok()
+                            && stream.write_all(&[0u8; 32 * 1024]).is_ok()
+                        {
+                            let chunk = [0u8; 4096];
+                            while !stop_conn.load(Ordering::Relaxed) {
+                                if stream.write_all(&chunk).is_err() {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                        discs_conn.fetch_add(1, Ordering::SeqCst);
+                    }));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        for h in conn_threads {
+            let _ = h.join();
+        }
+    });
+
+    let player = PlayerHandle::new();
+    let station = Station {
+        name: "Local Live WAV".to_string(),
+        url: format!("http://{addr}/live.wav"),
+        country: String::new(),
+        genre: String::new(),
+        format: "WAV".to_string(),
+        favorite: false,
+    };
+
+    // 1. Start playback -> connects once and reaches Playing
+    player.play(station);
+    wait_for_state(&player, PlaybackState::Playing, Duration::from_secs(5));
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+    // 2. Pause -> disconnects active stream and stays disconnected
+    player.toggle_pause();
+    wait_for_state(&player, PlaybackState::Paused, Duration::from_secs(5));
+
+    let disc_deadline = Instant::now() + Duration::from_secs(3);
+    while disconnects.load(Ordering::SeqCst) < 1 && Instant::now() < disc_deadline {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        disconnects.load(Ordering::SeqCst) >= 1,
+        "Expected first stream connection to close on pause"
+    );
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        1,
+        "Paused player must not reconnect while paused"
+    );
+
+    // 3. Resume -> starts a fresh connection (Buffering -> Playing)
+    player.toggle_pause();
+    let resume_states = wait_for_state(&player, PlaybackState::Playing, Duration::from_secs(5));
+    assert!(
+        resume_states.contains(&PlaybackState::Buffering),
+        "Expected Buffering before Playing on resume, got {resume_states:?}"
+    );
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "Resuming from pause should open a fresh live connection"
+    );
+
+    player.shutdown();
+    stop_server.store(true, Ordering::SeqCst);
+    server_handle.join().unwrap();
 }
