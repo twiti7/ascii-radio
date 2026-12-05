@@ -41,6 +41,18 @@ If you download the `.tar.gz` archive manually from [GitHub Releases](https://gi
 xattr -d com.apple.quarantine ./ascii-radio
 ```
 
+### Windows (WinGet)
+
+```powershell
+winget install twiti7.ascii-radio
+```
+
+To update to the latest version:
+
+```powershell
+winget upgrade twiti7.ascii-radio
+```
+
 ### Windows (GitHub Releases)
 
 Download the Windows `.zip` archive from [GitHub Releases](https://github.com/twiti7/ascii-radio/releases), extract it, and run `ascii-radio.exe`. If Windows SmartScreen warns on a browser-downloaded archive, click **More info → Run anyway** or unblock the file in PowerShell:
@@ -65,7 +77,7 @@ cd ascii-radio
 ```text
 ascii-radio [OPTIONS] [STREAM_URL]
 
-  --stations <path>   Load/save stations JSON from a custom path (default: stations.json)
+  --stations <path>   Load/save stations JSON from a custom path (default: beside exe or OS config dir)
   --url <url>         Add/select and immediately play the given stream URL
   --ascii             Pure 7-bit ASCII borders, fonts, and VU meters
   --eco               Start in low-CPU Eco VU meter mode
@@ -100,6 +112,8 @@ ascii-radio [OPTIONS] [STREAM_URL]
 ---
 
 ## `stations.json` Format
+
+By default, `ascii-radio` uses `stations.json` next to the executable in portable mode (excluding managed package directories like WinGet or Homebrew), and otherwise stores it in your OS config directory (`%APPDATA%\ascii-radio\stations.json` on Windows, `~/Library/Application Support/ascii-radio/stations.json` on macOS, `~/.config/ascii-radio/stations.json` on Linux) so your stations and settings survive `winget upgrade` and `brew upgrade`.
 
 Both an object with optional `"settings"` and `"stations"`, as well as a plain `[...]` station array, are supported:
 
@@ -143,6 +157,30 @@ On Windows with `stable-x86_64-pc-windows-gnu` and LLVM-MinGW (`clang` + `lld`):
 ```powershell
 $env:RUSTFLAGS = "-C link-self-contained=yes -C linker=clang -C link-arg=-fuse-ld=lld"
 cargo build --release
+```
+
+---
+
+## Publishing to WinGet
+
+The repository includes ready-to-use WinGet manifests and helper batch scripts for publishing and updating the `twiti7.ascii-radio` package in `microsoft/winget-pkgs` under `winget-scripts/`:
+
+- `winget-scripts/manifests/t/twiti7/ascii-radio/<version>/` — multi-file WinGet manifests (`version`, `installer`, and `defaultLocale`) targeting the Windows release archive (`NestedInstallerType: portable`, command alias `ascii-radio`).
+- `winget-scripts\winget-nowy-pakiet.bat` — validates the prepared manifest with `winget validate` and submits the initial Pull Request to `microsoft/winget-pkgs` using `wingetcreate submit`.
+- `winget-scripts\winget-aktualizuj.bat` — automates subsequent version upgrades after a new `vX.Y.Z` GitHub Release is published (and once the initial package PR has been merged into `microsoft/winget-pkgs`). Run it directly or pass the version number:
+
+  ```bat
+  winget-scripts\winget-aktualizuj.bat 0.1.3
+  ```
+
+  The script downloads `ascii-radio-<version>-x86_64-pc-windows-msvc.zip`, computes its `SHA256` hash, writes the updated manifest under `winget-scripts\manifests\`, and submits a new Pull Request.
+
+Both scripts automatically install `Microsoft.WingetCreate` via `winget` if it is not already present. To test a local manifest before submitting a Pull Request:
+
+```powershell
+winget settings --enable LocalManifestFiles
+winget validate --manifest "winget-scripts\manifests\t\twiti7\ascii-radio\0.1.2"
+winget install --manifest "winget-scripts\manifests\t\twiti7\ascii-radio\0.1.2"
 ```
 
 ---

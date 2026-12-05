@@ -310,16 +310,68 @@ pub fn guess_format_from_url(url: &str) -> String {
     }
 }
 
-pub fn default_stations_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Returns the platform-standard per-user config root directory:
+/// - Windows: `%APPDATA%` (fallback `%LOCALAPPDATA%`)
+/// - macOS: `$XDG_CONFIG_HOME` if set, otherwise `$HOME/Library/Application Support`
+/// - Linux / other Unix: `$XDG_CONFIG_HOME` if set, otherwise `$HOME/.config`
+pub fn user_config_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        non_empty_env_path("APPDATA").or_else(|| non_empty_env_path("LOCALAPPDATA"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        non_empty_env_path("XDG_CONFIG_HOME").or_else(|| {
+            non_empty_env_path("HOME").map(|h| h.join("Library").join("Application Support"))
+        })
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        non_empty_env_path("XDG_CONFIG_HOME")
+            .or_else(|| non_empty_env_path("HOME").map(|h| h.join(".config")))
+    }
+}
+
+fn is_managed_package_dir(dir: &Path) -> bool {
+    let normalized = dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    normalized.contains("\\microsoft\\winget\\packages\\")
+        || normalized.contains("\\cellar\\")
+        || normalized.contains("\\nix\\store\\")
+}
+
+/// Resolve the default `stations.json` path:
+/// 1. Portable mode: `stations.json` beside the executable (except inside managed package dirs).
+/// 2. Per-user OS config directory: `<config_dir>/ascii-radio/stations.json`.
+/// 3. Fallback: `stations.json` in the current working directory.
+pub fn resolve_default_stations_path(
+    exe_path: Option<&Path>,
+    config_dir: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(dir) = exe_path.and_then(Path::parent) {
+        if !is_managed_package_dir(dir) {
             let beside_exe = dir.join("stations.json");
             if beside_exe.exists() {
                 return beside_exe;
             }
         }
     }
+    if let Some(cfg) = config_dir {
+        return cfg.join("ascii-radio").join("stations.json");
+    }
     PathBuf::from("stations.json")
+}
+
+pub fn default_stations_path() -> PathBuf {
+    resolve_default_stations_path(std::env::current_exe().ok().as_deref(), user_config_dir())
 }
 
 fn st(name: &str, url: &str, country: &str, genre: &str, format: &str, favorite: bool) -> Station {

@@ -1,6 +1,6 @@
 use ascii_radio::stations::{
-    derive_name_from_url, guess_format_from_url, normalized_country, AppSettings, Station,
-    StationStore,
+    derive_name_from_url, guess_format_from_url, normalized_country, resolve_default_stations_path,
+    AppSettings, Station, StationStore,
 };
 use ascii_radio::ui::font::FontStyle;
 use ascii_radio::ui::theme::ThemeKind;
@@ -120,4 +120,56 @@ fn test_derive_name_and_format() {
         derive_name_from_url("https://stream.radio357.pl/"),
         "stream.radio357.pl"
     );
+}
+
+#[test]
+fn test_resolve_default_stations_path() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("ascii_radio_path_test_{nanos}"));
+    let portable_dir = root.join("portable");
+    let config_dir = root.join("config");
+    let winget_pkg_dir = root
+        .join("Microsoft")
+        .join("WinGet")
+        .join("Packages")
+        .join("twiti7.ascii-radio");
+
+    fs::create_dir_all(&portable_dir).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::create_dir_all(&winget_pkg_dir).unwrap();
+
+    // 1. Portable mode: stations.json beside exe outside managed package dir
+    let portable_exe = portable_dir.join("ascii-radio.exe");
+    let portable_stations = portable_dir.join("stations.json");
+    fs::write(&portable_stations, "[]").unwrap();
+    assert_eq!(
+        resolve_default_stations_path(Some(&portable_exe), Some(config_dir.clone())),
+        portable_stations
+    );
+
+    // 2. No stations.json beside exe -> OS config dir
+    let symlink_exe = root.join("WinGet").join("Links").join("ascii-radio.exe");
+    assert_eq!(
+        resolve_default_stations_path(Some(&symlink_exe), Some(config_dir.clone())),
+        config_dir.join("ascii-radio").join("stations.json")
+    );
+
+    // 3. Managed package dir (WinGet\Packages) ignores bundled stations.json -> OS config dir
+    let winget_exe = winget_pkg_dir.join("ascii-radio.exe");
+    fs::write(winget_pkg_dir.join("stations.json"), "[]").unwrap();
+    assert_eq!(
+        resolve_default_stations_path(Some(&winget_exe), Some(config_dir.clone())),
+        config_dir.join("ascii-radio").join("stations.json")
+    );
+
+    // 4. No stations.json beside exe and no config_dir -> cwd fallback
+    assert_eq!(
+        resolve_default_stations_path(Some(&symlink_exe), None),
+        PathBuf::from("stations.json")
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }

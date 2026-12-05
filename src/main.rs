@@ -233,7 +233,7 @@ fn print_help() {
            ascii-radio [OPTIONS] [STREAM_URL]\n\
          \n\
          OPTIONS:\n\
-           --stations <path>   Load/save stations JSON from custom path (default: stations.json)\n\
+           --stations <path>   Load/save stations JSON from custom path (default: beside exe or OS config dir)\n\
            --url <url>         Add/select and immediately play a stream URL\n\
            --ascii             Pure 7-bit ASCII borders, fonts, and VU meters\n\
            --eco               Start in low-CPU Eco VU meter mode\n\
