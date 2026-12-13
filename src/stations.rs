@@ -1,3 +1,4 @@
+use crate::audio::eq::EqConfig;
 use crate::ui::font::FontStyle;
 use crate::ui::theme::ThemeKind;
 use crate::ui::visualizer::VisualizerMode;
@@ -23,6 +24,8 @@ pub struct AppSettings {
     pub muted: bool,
     #[serde(default)]
     pub last_station_url: Option<String>,
+    #[serde(default)]
+    pub eq: EqConfig,
 }
 
 impl Default for AppSettings {
@@ -34,6 +37,7 @@ impl Default for AppSettings {
             volume: default_volume(),
             muted: false,
             last_station_url: None,
+            eq: EqConfig::default(),
         }
     }
 }
@@ -105,6 +109,7 @@ impl StationStore {
             (wrapper.stations, wrapper.settings)
         };
         settings.volume = settings.volume.clamp(0.0, 1.5);
+        settings.eq = settings.eq.sanitized();
 
         for s in &mut stations {
             if s.format.trim().is_empty() {

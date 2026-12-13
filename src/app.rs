@@ -1,5 +1,6 @@
 use crate::audio::analyzer::AudioAnalyzer;
 use crate::audio::engine::{PlaybackState, PlayerEvent, PlayerHandle};
+use crate::audio::eq::{EqConfig, EQ_BAND_COUNT};
 use crate::stations::{
     derive_name_from_url, guess_format_from_url, normalized_country, AppSettings, Station,
     StationStore,
@@ -57,6 +58,7 @@ pub struct App {
     vis_mode: VisualizerMode,
     font_style: FontStyle,
     theme_kind: ThemeKind,
+    eq_config: EqConfig,
     ascii_only: bool,
 
     modal: ActiveModal,
@@ -115,8 +117,10 @@ impl App {
         };
 
         let theme_kind = store.settings.theme;
+        let eq_config = store.settings.eq.sanitized();
+        player.set_eq(eq_config);
         let last_station_url = store.settings.last_station_url.clone();
-        let output_format_label = player.output_format_label().to_string();
+        let output_format_label = player.output_format_label();
 
         let mut app = Self {
             store,
@@ -144,6 +148,7 @@ impl App {
             vis_mode,
             font_style,
             theme_kind,
+            eq_config,
             ascii_only: cfg.ascii_only,
             modal: ActiveModal::None,
             toast: None,
@@ -223,6 +228,7 @@ impl App {
                     search_query: &self.search_query,
                     vis_mode: self.vis_mode,
                     font_style: self.font_style,
+                    eq_config: self.eq_config,
                     theme,
                     analyzer: &self.analyzer,
                     tick: self.tick,
@@ -699,6 +705,9 @@ impl App {
                 self.persist_ui_settings();
                 self.set_toast(format!("Visualizer: {}", self.vis_mode.label()));
             }
+            KeyCode::Char('g') | KeyCode::Char('G') => {
+                self.modal = ActiveModal::Equalizer { selected_band: 0 };
+            }
             KeyCode::Char('t') | KeyCode::Char('T') => {
                 self.theme_kind = self.theme_kind.next();
                 self.persist_ui_settings();
@@ -739,6 +748,10 @@ impl App {
                                     self.playing_index = Some(pi - 1);
                                 }
                             }
+                            if self.last_station_url.as_deref() == Some(removed.url.as_str()) {
+                                self.last_station_url = None;
+                                self.persist_ui_settings();
+                            }
                             self.rebuild_filter();
                             self.set_toast(format!("Deleted: {}", removed.name));
                         }
@@ -748,6 +761,78 @@ impl App {
                         self.modal = ActiveModal::None;
                     }
                     _ => {}
+                }
+            }
+            ActiveModal::Equalizer { selected_band } => {
+                let mut band = (*selected_band).min(EQ_BAND_COUNT - 1);
+                let mut close_modal = false;
+                let mut persist_now = false;
+                match key.code {
+                    KeyCode::Esc
+                    | KeyCode::Enter
+                    | KeyCode::Char('g')
+                    | KeyCode::Char('G')
+                    | KeyCode::Char('q') => {
+                        close_modal = true;
+                        persist_now = self.settings_dirty_at.is_some();
+                    }
+                    KeyCode::Left | KeyCode::Char('h') => {
+                        band = band.checked_sub(1).unwrap_or(EQ_BAND_COUNT - 1);
+                    }
+                    KeyCode::Right | KeyCode::Char('l') => {
+                        band = (band + 1) % EQ_BAND_COUNT;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('+') | KeyCode::Char('=') => {
+                        self.eq_config.adjust_band(band, 1.0);
+                        self.player.set_eq(self.eq_config);
+                        self.settings_dirty_at = Some(Instant::now());
+                    }
+                    KeyCode::Down
+                    | KeyCode::Char('j')
+                    | KeyCode::Char('-')
+                    | KeyCode::Char('_') => {
+                        self.eq_config.adjust_band(band, -1.0);
+                        self.player.set_eq(self.eq_config);
+                        self.settings_dirty_at = Some(Instant::now());
+                    }
+                    KeyCode::PageUp => {
+                        self.eq_config.adjust_band(band, 3.0);
+                        self.player.set_eq(self.eq_config);
+                        self.settings_dirty_at = Some(Instant::now());
+                    }
+                    KeyCode::PageDown => {
+                        self.eq_config.adjust_band(band, -3.0);
+                        self.player.set_eq(self.eq_config);
+                        self.settings_dirty_at = Some(Instant::now());
+                    }
+                    KeyCode::Char('p') | KeyCode::Tab => {
+                        self.eq_config.preset = self.eq_config.preset.next();
+                        self.player.set_eq(self.eq_config);
+                        persist_now = true;
+                    }
+                    KeyCode::Char('P') | KeyCode::BackTab => {
+                        self.eq_config.preset = self.eq_config.preset.prev();
+                        self.player.set_eq(self.eq_config);
+                        persist_now = true;
+                    }
+                    KeyCode::Char('0') | KeyCode::Backspace | KeyCode::Delete => {
+                        self.eq_config.zero_band(band);
+                        self.player.set_eq(self.eq_config);
+                        persist_now = true;
+                    }
+                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                        self.eq_config.reset_flat();
+                        self.player.set_eq(self.eq_config);
+                        persist_now = true;
+                    }
+                    _ => {}
+                }
+                *selected_band = band;
+                if close_modal {
+                    self.modal = ActiveModal::None;
+                }
+                if persist_now {
+                    self.persist_ui_settings();
                 }
             }
             ActiveModal::StationForm(form) => {
@@ -822,8 +907,8 @@ impl App {
                             .unwrap_or(false);
                         let existing_fmt = edit_idx
                             .and_then(|i| self.store.stations.get(i))
+                            .filter(|s| s.url == url_trimmed && !s.format.is_empty())
                             .map(|s| s.format.clone())
-                            .filter(|f| !f.is_empty())
                             .unwrap_or_else(|| guess_format_from_url(&url_trimmed));
 
                         let station = Station {
@@ -860,6 +945,13 @@ impl App {
                         self.modal = ActiveModal::None;
                         self.search_query.clear();
                         self.search_active = false;
+                        if let (Some(idx), Some(cf)) = (saved_idx, self.country_filter.as_deref()) {
+                            if !normalized_country(&self.store.stations[idx])
+                                .eq_ignore_ascii_case(cf)
+                            {
+                                self.country_filter = None;
+                            }
+                        }
                         self.rebuild_filter();
 
                         if let Some(idx) = saved_idx {
@@ -970,6 +1062,7 @@ impl App {
             volume: self.player.volume(),
             muted: self.player.is_muted(),
             last_station_url: self.last_station_url.clone(),
+            eq: self.eq_config,
         });
     }
 

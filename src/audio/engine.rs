@@ -1,3 +1,4 @@
+use crate::audio::eq::EqConfig;
 use crate::audio::hls::{
     is_fmp4_playlist, resolve_hls_media, run_fmp4_hls_loop, sleep_cancelable,
     start_continuous_hls_feeder, ContinuousHlsFeed,
@@ -90,9 +91,6 @@ pub struct PlayerHandle {
     event_rx: mpsc::Receiver<TaggedEvent>,
     sink: Arc<AudioSink>,
     vis_ring: Arc<Mutex<VisRing>>,
-    device_sample_rate: u32,
-    output_format_label: String,
-    output_device_name: String,
     volume: Arc<Mutex<f32>>,
     muted: Arc<AtomicBool>,
 }
@@ -257,9 +255,6 @@ impl PlayerHandle {
             .recv()
             .unwrap_or_else(|_| AudioOutput::headless_fallback().sink());
         let vis_ring = Arc::clone(sink.vis_ring());
-        let device_sample_rate = sink.sample_rate();
-        let output_format_label = sink.output_format_label();
-        let output_device_name = sink.output_device_name();
         let initial_vol = sink.volume();
         let volume_cache = Arc::new(Mutex::new(initial_vol));
         let muted_cache = Arc::new(AtomicBool::new(false));
@@ -269,9 +264,6 @@ impl PlayerHandle {
             event_rx,
             sink,
             vis_ring,
-            device_sample_rate,
-            output_format_label,
-            output_device_name,
             volume: volume_cache,
             muted: muted_cache,
         }
@@ -312,6 +304,10 @@ impl PlayerHandle {
         self.set_muted(next);
     }
 
+    pub fn set_eq(&self, eq: EqConfig) {
+        self.sink.set_eq_bands(eq.active_bands());
+    }
+
     pub fn volume(&self) -> f32 {
         self.volume.lock().map(|g| *g).unwrap_or(1.0)
     }
@@ -321,15 +317,15 @@ impl PlayerHandle {
     }
 
     pub fn device_sample_rate(&self) -> u32 {
-        self.device_sample_rate
+        self.sink.sample_rate()
     }
 
-    pub fn output_format_label(&self) -> &str {
-        &self.output_format_label
+    pub fn output_format_label(&self) -> String {
+        self.sink.output_format_label()
     }
 
-    pub fn output_device_name(&self) -> &str {
-        &self.output_device_name
+    pub fn output_device_name(&self) -> String {
+        self.sink.output_device_name()
     }
 
     pub fn vis_ring(&self) -> &Arc<Mutex<VisRing>> {
@@ -433,7 +429,7 @@ fn run_station_session(
             return;
         }
 
-        output.clear_buffer();
+        output.clear_buffer_for_session(session_id);
 
         match res {
             Ok(()) => {
