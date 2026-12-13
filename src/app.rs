@@ -173,10 +173,15 @@ impl App {
 
     pub fn run(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
         let mut last_frame = Instant::now();
+        let mut needs_redraw = true;
 
         while !self.should_quit {
-            self.drain_player_events();
-            self.expire_toast();
+            if self.drain_player_events() {
+                needs_redraw = true;
+            }
+            if self.expire_toast() {
+                needs_redraw = true;
+            }
             if let Some(dirty_at) = self.settings_dirty_at {
                 if dirty_at.elapsed() >= Duration::from_millis(400) {
                     self.persist_ui_settings();
@@ -188,76 +193,83 @@ impl App {
             last_frame = now;
 
             let active_audio = self.state == PlaybackState::Playing;
-            let compute_fft = self.vis_mode.needs_fft();
-            let n_bars = desired_bar_count(self.last_geo.visualizer_inner);
-            self.analyzer.update(
-                self.player.vis_ring(),
-                active_audio,
-                compute_fft,
-                n_bars,
-                dt,
-            );
+            let animating = active_audio
+                || matches!(
+                    self.state,
+                    PlaybackState::Buffering | PlaybackState::Reconnecting
+                )
+                || !self.analyzer.is_idle();
 
-            let elapsed_secs = self.current_elapsed_secs();
-            let theme = Theme::from_kind(self.theme_kind, self.ascii_only);
-            let toast_str = self.toast.as_ref().map(|(s, _)| s.as_str());
+            if animating || needs_redraw {
+                let compute_fft = self.vis_mode.needs_fft();
+                let n_bars = desired_bar_count(self.last_geo.visualizer_inner);
+                self.analyzer.update(
+                    self.player.vis_ring(),
+                    active_audio,
+                    compute_fft,
+                    n_bars,
+                    dt,
+                );
 
-            let selected_row_index = self.selected_row_index();
-            let country_filter = self.country_filter.as_deref();
+                let elapsed_secs = self.current_elapsed_secs();
+                let theme = Theme::from_kind(self.theme_kind, self.ascii_only);
+                let toast_str = self.toast.as_ref().map(|(s, _)| s.as_str());
 
-            terminal.draw(|frame| {
-                let snap = UiSnapshot {
-                    stations: &self.store.stations,
-                    filtered_indices: &self.filtered_indices,
-                    list_rows: &self.list_rows,
-                    selected_row_index,
-                    country_filter,
-                    playing_index: self.playing_index,
-                    state: self.state,
-                    track_title: &self.track_title,
-                    icy_genre: &self.icy_genre,
-                    codec_info: &self.codec_info,
-                    sample_rate: self.sample_rate,
-                    channels: self.channels,
-                    bitrate_kbps: self.bitrate_kbps,
-                    output_format_label: &self.output_format_label,
-                    elapsed_secs,
-                    volume: self.player.volume(),
-                    muted: self.player.is_muted(),
-                    search_active: self.search_active,
-                    search_query: &self.search_query,
-                    vis_mode: self.vis_mode,
-                    font_style: self.font_style,
-                    eq_config: self.eq_config,
-                    theme,
-                    analyzer: &self.analyzer,
-                    tick: self.tick,
-                    modal: &self.modal,
-                    status_toast: toast_str,
-                    last_error: self.last_error.as_deref(),
-                };
-                self.last_geo = render_app(frame, &snap, &mut self.list_state);
-            })?;
+                let selected_row_index = self.selected_row_index();
+                let country_filter = self.country_filter.as_deref();
 
-            self.tick = self.tick.wrapping_add(1);
+                terminal.draw(|frame| {
+                    let snap = UiSnapshot {
+                        stations: &self.store.stations,
+                        filtered_indices: &self.filtered_indices,
+                        list_rows: &self.list_rows,
+                        selected_row_index,
+                        country_filter,
+                        playing_index: self.playing_index,
+                        state: self.state,
+                        track_title: &self.track_title,
+                        icy_genre: &self.icy_genre,
+                        codec_info: &self.codec_info,
+                        sample_rate: self.sample_rate,
+                        channels: self.channels,
+                        bitrate_kbps: self.bitrate_kbps,
+                        output_format_label: &self.output_format_label,
+                        elapsed_secs,
+                        volume: self.player.volume(),
+                        muted: self.player.is_muted(),
+                        search_active: self.search_active,
+                        search_query: &self.search_query,
+                        vis_mode: self.vis_mode,
+                        font_style: self.font_style,
+                        eq_config: self.eq_config,
+                        theme,
+                        analyzer: &self.analyzer,
+                        tick: self.tick,
+                        modal: &self.modal,
+                        status_toast: toast_str,
+                        last_error: self.last_error.as_deref(),
+                    };
+                    self.last_geo = render_app(frame, &snap, &mut self.list_state);
+                })?;
 
-            let frame_timeout = if self.state == PlaybackState::Playing {
+                self.tick = self.tick.wrapping_add(1);
+                needs_redraw = false;
+            }
+
+            let frame_timeout = if active_audio {
                 if self.vis_mode == VisualizerMode::EcoMinimal {
                     Duration::from_millis(140)
                 } else {
                     Duration::from_millis(33)
                 }
-            } else if matches!(
-                self.state,
-                PlaybackState::Buffering | PlaybackState::Reconnecting
-            ) || !self.analyzer.is_idle()
-            {
+            } else if animating {
                 Duration::from_millis(60)
             } else {
                 Duration::from_millis(250)
             };
 
             if event::poll(frame_timeout)? {
+                needs_redraw = true;
                 match event::read()? {
                     Event::Key(key) => {
                         // Filter out KeyEventKind::Release on Windows to avoid double triggers
@@ -300,8 +312,10 @@ impl App {
         Ok(())
     }
 
-    fn drain_player_events(&mut self) {
+    fn drain_player_events(&mut self) -> bool {
+        let mut changed = false;
         while let Some(ev) = self.player.try_recv_event() {
+            changed = true;
             match ev {
                 PlayerEvent::StateChanged(new_state) => {
                     if self.state == PlaybackState::Playing && new_state != PlaybackState::Playing {
@@ -370,6 +384,7 @@ impl App {
                 }
             }
         }
+        changed
     }
 
     fn current_elapsed_secs(&self) -> u64 {
@@ -384,12 +399,14 @@ impl App {
         self.toast = Some((msg.into(), Instant::now()));
     }
 
-    fn expire_toast(&mut self) {
+    fn expire_toast(&mut self) -> bool {
         if let Some((_, ts)) = &self.toast {
             if ts.elapsed() > Duration::from_secs(4) {
                 self.toast = None;
+                return true;
             }
         }
+        false
     }
 
     fn rebuild_filter(&mut self) {

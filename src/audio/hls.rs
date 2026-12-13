@@ -318,11 +318,14 @@ impl Read for BytePipeReader {
             }
             if !guard.buf.is_empty() {
                 let n = out.len().min(guard.buf.len());
-                for slot in out[..n].iter_mut() {
-                    if let Some(b) = guard.buf.pop_front() {
-                        *slot = b;
-                    }
+                let (first, second) = guard.buf.as_slices();
+                let first_copy = n.min(first.len());
+                out[..first_copy].copy_from_slice(&first[..first_copy]);
+                if first_copy < n {
+                    let rem = n - first_copy;
+                    out[first_copy..n].copy_from_slice(&second[..rem]);
                 }
+                guard.buf.drain(..n);
                 self.inner.can_write.notify_one();
                 if let Some(counter) = &self.bytes_counter {
                     counter.fetch_add(n as u64, Ordering::Relaxed);

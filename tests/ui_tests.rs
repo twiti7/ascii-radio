@@ -48,7 +48,15 @@ fn test_render_app_all_visualizers_themes_and_modals() {
     ];
 
     let mut analyzer = AudioAnalyzer::new(44_100);
-    analyzer.process_stereo_slice(&[0.4, -0.4, 0.2, -0.2], true, 16, 0.033);
+    let sine: Vec<f32> = (0..1024)
+        .flat_map(|i| {
+            let s = 0.6 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 44_100.0).sin();
+            [s, s]
+        })
+        .collect();
+    for _ in 0..4 {
+        analyzer.process_stereo_slice(&sine, true, 16, 0.033);
+    }
 
     let vis_modes = [
         VisualizerMode::SpectrumBars,
@@ -136,6 +144,38 @@ fn test_render_app_all_visualizers_themes_and_modals() {
                         .unwrap();
                     assert!(geo.station_list_inner.width > 0);
                     assert!(geo.visualizer_inner.width > 0);
+                    if geo.visualizer_inner.width >= 6
+                        && geo.visualizer_inner.height >= 3
+                        && matches!(
+                            vis_mode,
+                            VisualizerMode::SpectrumBars
+                                | VisualizerMode::MirrorBars
+                                | VisualizerMode::RetroLed
+                                | VisualizerMode::StereoVu
+                        )
+                    {
+                        let buf = terminal.backend().buffer();
+                        let mut has_non_blank = false;
+                        for y in geo.visualizer_inner.y
+                            ..geo.visualizer_inner.y + geo.visualizer_inner.height
+                        {
+                            for x in geo.visualizer_inner.x
+                                ..geo.visualizer_inner.x + geo.visualizer_inner.width
+                            {
+                                if buf.cell((x, y)).is_some_and(|c| c.symbol() != " ") {
+                                    has_non_blank = true;
+                                    break;
+                                }
+                            }
+                            if has_non_blank {
+                                break;
+                            }
+                        }
+                        assert!(
+                            has_non_blank,
+                            "expected non-blank visualizer cells for {vis_mode:?}"
+                        );
+                    }
                 }
             }
         }

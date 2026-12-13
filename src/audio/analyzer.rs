@@ -9,8 +9,11 @@ const WAVE_POINTS: usize = 128;
 
 pub struct AudioAnalyzer {
     fft: Arc<dyn Fft<f32>>,
+    fft_scratch: Vec<Complex<f32>>,
     hann_window: Vec<f32>,
     fft_buf: Vec<Complex<f32>>,
+    bin_map_key: (u32, usize),
+    bin_map: Vec<(usize, usize, f32)>,
     raw_stereo: Vec<f32>,
 
     pub bars: Vec<f32>,
@@ -35,6 +38,7 @@ impl AudioAnalyzer {
     pub fn new(sample_rate: u32) -> Self {
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(FFT_SIZE);
+        let scratch_len = fft.get_inplace_scratch_len();
 
         let hann_window = (0..FFT_SIZE)
             .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos()))
@@ -42,8 +46,11 @@ impl AudioAnalyzer {
 
         Self {
             fft,
+            fft_scratch: vec![Complex::new(0.0, 0.0); scratch_len],
             hann_window,
             fft_buf: vec![Complex::new(0.0, 0.0); FFT_SIZE],
+            bin_map_key: (0, 0),
+            bin_map: Vec::with_capacity(MAX_BARS),
             raw_stereo: vec![0.0; FFT_SIZE * 2],
             bars: vec![0.0; MAX_BARS],
             bar_peaks: vec![0.0; MAX_BARS],
@@ -183,24 +190,15 @@ impl AudioAnalyzer {
             self.fft_buf[i] = Complex::new(mono * self.hann_window[i], 0.0);
         }
 
-        self.fft.process(&mut self.fft_buf);
+        self.fft
+            .process_with_scratch(&mut self.fft_buf, &mut self.fft_scratch);
 
-        let nyquist = self.sample_rate as f32 * 0.5;
-        let max_freq = (nyquist * 0.88).clamp(4000.0, 16000.0);
-        let min_freq = 45.0_f32;
-        let half_bins = FFT_SIZE / 2;
-        let bin_hz = self.sample_rate as f32 / FFT_SIZE as f32;
+        if self.bin_map_key != (self.sample_rate, n_bars) {
+            self.rebuild_bin_map(n_bars);
+        }
         let norm_scale = 2.0 / (FFT_SIZE as f32 * 0.5); // Hann coherent gain compensation
 
-        for b in 0..n_bars {
-            let t0 = b as f32 / n_bars as f32;
-            let t1 = (b + 1) as f32 / n_bars as f32;
-            let f0 = min_freq * (max_freq / min_freq).powf(t0);
-            let f1 = min_freq * (max_freq / min_freq).powf(t1);
-
-            let bin_start = ((f0 / bin_hz).floor() as usize).clamp(1, half_bins - 1);
-            let bin_end = ((f1 / bin_hz).ceil() as usize).clamp(bin_start + 1, half_bins);
-
+        for (b, &(bin_start, bin_end, tilt)) in self.bin_map.iter().enumerate() {
             let mut max_mag = 0.0_f32;
             let mut sum_mag = 0.0_f32;
             for bin in &self.fft_buf[bin_start..bin_end] {
@@ -211,8 +209,6 @@ impl AudioAnalyzer {
             let avg_mag = sum_mag / (bin_end - bin_start) as f32;
             let combined = max_mag * 0.65 + avg_mag * 0.35;
 
-            // Slight high-frequency tilt (+3 dB/oct equivalent boost) so cymbals/treble stay lively
-            let tilt = 1.0 + t0 * 1.4;
             let db = amp_to_db(combined * tilt);
             let target = db_to_norm(db);
 
@@ -224,6 +220,29 @@ impl AudioAnalyzer {
                 dt,
             );
         }
+    }
+
+    fn rebuild_bin_map(&mut self, n_bars: usize) {
+        self.bin_map.clear();
+        let nyquist = self.sample_rate as f32 * 0.5;
+        let max_freq = (nyquist * 0.88).clamp(4000.0, 16000.0);
+        let min_freq = 45.0_f32;
+        let half_bins = FFT_SIZE / 2;
+        let bin_hz = self.sample_rate as f32 / FFT_SIZE as f32;
+
+        for b in 0..n_bars {
+            let t0 = b as f32 / n_bars as f32;
+            let t1 = (b + 1) as f32 / n_bars as f32;
+            let f0 = min_freq * (max_freq / min_freq).powf(t0);
+            let f1 = min_freq * (max_freq / min_freq).powf(t1);
+
+            let bin_start = ((f0 / bin_hz).floor() as usize).clamp(1, half_bins - 1);
+            let bin_end = ((f1 / bin_hz).ceil() as usize).clamp(bin_start + 1, half_bins);
+            // Slight high-frequency tilt (+3 dB/oct equivalent boost) so cymbals/treble stay lively
+            let tilt = 1.0 + t0 * 1.4;
+            self.bin_map.push((bin_start, bin_end, tilt));
+        }
+        self.bin_map_key = (self.sample_rate, n_bars);
     }
 
     fn decay_to_idle(&mut self, dt: f32) {

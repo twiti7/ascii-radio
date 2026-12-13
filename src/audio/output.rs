@@ -43,6 +43,10 @@ impl AudioRing {
         self.len
     }
 
+    pub fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -319,19 +323,22 @@ impl AudioSink {
                 return;
             }
 
-            let written = {
+            let (written, mostly_full) = {
                 if let Ok(mut ring) = self.ring.lock() {
                     if self.active_session.load(Ordering::Acquire) != session_id {
                         return;
                     }
-                    ring.push_slice(stereo_samples)
+                    let w = ring.push_slice(stereo_samples);
+                    let mf = ring.len() * 4 >= ring.capacity() * 3;
+                    (w, mf)
                 } else {
-                    0
+                    (0, false)
                 }
             };
             stereo_samples = &stereo_samples[written..];
             if !stereo_samples.is_empty() {
-                thread::sleep(Duration::from_millis(8));
+                let sleep_ms = if mostly_full { 24 } else { 8 };
+                thread::sleep(Duration::from_millis(sleep_ms));
             }
         }
     }
