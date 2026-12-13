@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct HlsSegmentEntry {
@@ -252,18 +252,22 @@ impl BytePipe {
 
 impl BytePipeWriter {
     pub fn write_all_cancelable(&self, mut data: &[u8]) -> bool {
-        let mut guard = self.inner.state.lock().unwrap();
+        let Ok(mut guard) = self.inner.state.lock() else {
+            return false;
+        };
         while !data.is_empty() {
             if is_stopped(&self.cancel, &self.local_stop) || guard.closed {
                 return false;
             }
             let free = self.inner.capacity.saturating_sub(guard.buf.len());
             if free == 0 {
-                let (g, _) = self
+                let Ok((g, _)) = self
                     .inner
                     .can_write
                     .wait_timeout(guard, Duration::from_millis(100))
-                    .unwrap();
+                else {
+                    return false;
+                };
                 guard = g;
                 continue;
             }
@@ -305,7 +309,9 @@ impl Read for BytePipeReader {
         if out.is_empty() {
             return Ok(0);
         }
-        let mut guard = self.inner.state.lock().unwrap();
+        let Ok(mut guard) = self.inner.state.lock() else {
+            return Err(io::Error::other("HLS byte pipe lock poisoned"));
+        };
         loop {
             if is_stopped(&self.cancel, &self.local_stop) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
@@ -313,7 +319,9 @@ impl Read for BytePipeReader {
             if !guard.buf.is_empty() {
                 let n = out.len().min(guard.buf.len());
                 for slot in out[..n].iter_mut() {
-                    *slot = guard.buf.pop_front().unwrap();
+                    if let Some(b) = guard.buf.pop_front() {
+                        *slot = b;
+                    }
                 }
                 self.inner.can_write.notify_one();
                 if let Some(counter) = &self.bytes_counter {
@@ -324,11 +332,13 @@ impl Read for BytePipeReader {
             if guard.closed {
                 return Ok(0);
             }
-            let (g, _) = self
+            let Ok((g, _)) = self
                 .inner
                 .can_read
                 .wait_timeout(guard, Duration::from_millis(100))
-                .unwrap();
+            else {
+                return Err(io::Error::other("HLS byte pipe lock poisoned"));
+            };
             guard = g;
         }
     }
@@ -437,6 +447,7 @@ where
         let mut last_title = String::new();
         let mut demux_out = Vec::with_capacity(64 * 1024);
         let mut consecutive_fetch_errors = 0_u32;
+        let mut consecutive_seg_errors = 0_u32;
         let mut consecutive_empty_polls = 0_u32;
 
         while !is_stopped(&cancel, &stop_thread) {
@@ -478,9 +489,9 @@ where
                     }
                 }
 
-                let t0 = Instant::now();
                 if let Ok(bytes) = fetch_bytes(&agent, &seg.url) {
                     downloaded_any = true;
+                    consecutive_seg_errors = 0;
                     last_seq = Some(seg.seq);
 
                     let path_lower = seg
@@ -505,9 +516,12 @@ where
                     }
                 } else {
                     last_seq = Some(seg.seq);
+                    consecutive_seg_errors += 1;
+                    if consecutive_seg_errors >= 5 {
+                        writer.close();
+                        return;
+                    }
                 }
-
-                let _ = t0;
             }
 
             if playlist.end_list {

@@ -3,13 +3,14 @@ use ascii_radio::audio::aac::{
 };
 use ascii_radio::audio::analyzer::{AudioAnalyzer, FFT_SIZE};
 use ascii_radio::audio::engine::{PlaybackState, PlayerEvent, PlayerHandle};
+use ascii_radio::audio::eq::{EqConfig, EqPreset, GraphicEq, EQ_BAND_COUNT, EQ_MAX_DB, EQ_MIN_DB};
 use ascii_radio::audio::hls::{
     parse_hls_media_playlist, select_hls_variant, strip_leading_id3v2, BytePipe,
 };
-use ascii_radio::audio::icy::IcyDemuxReader;
+use ascii_radio::audio::icy::{open_icy_stream, IcyDemuxReader};
 use ascii_radio::audio::mpegts::MpegTsAudioDemuxer;
 use ascii_radio::audio::output::{
-    perceptual_gain, soft_limit, AudioRing, OutputWatchdog, RecoveryAction, VisRing,
+    perceptual_gain, soft_limit, AudioOutput, AudioRing, OutputWatchdog, RecoveryAction, VisRing,
 };
 use ascii_radio::audio::playlist::{
     is_hls_content, parse_plain_m3u, parse_pls, parse_xspf, resolve_relative_url,
@@ -808,4 +809,252 @@ fn test_pause_during_buffering_drops_stale_session_events() {
     );
 
     player.shutdown();
+}
+
+#[test]
+fn test_clear_buffer_for_session_ignores_stale_session() {
+    let output = AudioOutput::headless_fallback();
+    let sink = output.sink();
+    let cancel = AtomicBool::new(false);
+
+    let s1 = sink.start_new_session();
+    sink.push_samples_for_session(&[0.25, -0.25, 0.25, -0.25], s1, &cancel);
+
+    let s2 = sink.start_new_session();
+    sink.push_samples_for_session(&[0.75, -0.75, 0.75, -0.75], s2, &cancel);
+
+    // Clearing with stale session id must NOT wipe session 2's samples
+    sink.clear_buffer_for_session(s1);
+    let mut latest = [0.0_f32; 4];
+    sink.vis_ring().lock().unwrap().copy_latest(&mut latest);
+    assert_eq!(latest, [0.75, -0.75, 0.75, -0.75]);
+
+    // Clearing with active session id DOES wipe samples
+    sink.clear_buffer_for_session(s2);
+    sink.vis_ring().lock().unwrap().copy_latest(&mut latest);
+    assert_eq!(latest, [0.0; 4]);
+}
+
+fn spawn_icy_test_server(response: Vec<u8>) -> (std::net::SocketAddr, TestServerGuard) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop_server);
+    let handle = thread::spawn(move || {
+        let mut conn_threads = Vec::new();
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let payload = response.clone();
+                    conn_threads.push(thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        read_http_request_headers(&mut stream);
+                        let _ = stream.write_all(&payload);
+                    }));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        for h in conn_threads {
+            let _ = h.join();
+        }
+    });
+
+    (
+        addr,
+        TestServerGuard {
+            stop: stop_server,
+            handle: Some(handle),
+        },
+    )
+}
+
+#[test]
+fn test_legacy_shoutcast_crlf_rejection_and_header_limits() {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(2))
+        .timeout_read(Duration::from_secs(2))
+        .timeout_write(Duration::from_secs(2))
+        .build();
+    let cancel = AtomicBool::new(false);
+
+    // 1. Reject CRLF / control characters in URL before opening raw socket
+    let crlf_res = open_icy_stream(&agent, "http://127.0.0.1:9/live\r\nX-Injected: 1", &cancel);
+    assert!(crlf_res.is_err());
+
+    // 2. Accept valid legacy Shoutcast v1 ICY 200 OK response and keep audio body intact
+    let (ok_addr, _ok_guard) = spawn_icy_test_server(
+        b"ICY 200 OK\r\nicy-name:LegacyTest\r\nicy-br:128\r\n\r\nAUDIO".to_vec(),
+    );
+    let mut stream = open_icy_stream(&agent, &format!("http://{ok_addr}/stream"), &cancel)
+        .expect("Legacy ICY 200 OK should succeed via fallback");
+    assert_eq!(stream.headers.name.as_deref(), Some("LegacyTest"));
+    assert_eq!(stream.headers.bitrate_kbps, Some(128));
+    let mut body = Vec::new();
+    stream.reader.read_to_end(&mut body).unwrap();
+    assert_eq!(&body, b"AUDIO");
+
+    // 3. Reject responses exceeding MAX_LEGACY_HEADER_LINES
+    let mut spam = b"ICY 200 OK\r\n".to_vec();
+    for _ in 0..140 {
+        spam.extend_from_slice(b"X-Spam: 1\r\n");
+    }
+    spam.extend_from_slice(b"\r\n");
+    let (spam_addr, _spam_guard) = spawn_icy_test_server(spam);
+    let spam_err = match open_icy_stream(&agent, &format!("http://{spam_addr}/spam"), &cancel) {
+        Ok(_) => panic!("Excessive header lines must be rejected"),
+        Err(err) => err,
+    };
+    assert!(
+        spam_err.contains("Too many HTTP response headers"),
+        "unexpected error: {spam_err}"
+    );
+}
+
+fn generate_stereo_sine(freq_hz: f32, sample_rate: u32, frames: usize, amp: f32) -> Vec<f32> {
+    let mut out = vec![0.0_f32; frames * 2];
+    for i in 0..frames {
+        let s = amp * (2.0 * PI * freq_hz * i as f32 / sample_rate as f32).sin();
+        out[i * 2] = s;
+        out[i * 2 + 1] = s;
+    }
+    out
+}
+
+fn rms_left(stereo: &[f32], skip_frames: usize) -> f32 {
+    let mut sum_sq = 0.0_f64;
+    let mut count = 0_usize;
+    for frame in stereo.as_chunks::<2>().0.iter().skip(skip_frames) {
+        let x = frame[0] as f64;
+        sum_sq += x * x;
+        count += 1;
+    }
+    (sum_sq / count.max(1) as f64).sqrt() as f32
+}
+
+#[test]
+fn test_eq_flat_is_bit_exact_bypass() {
+    let mut eq = GraphicEq::new(48_000);
+    assert!(eq.is_bypass());
+    let original = generate_stereo_sine(440.0, 48_000, 1024, 0.45);
+    let mut processed = original.clone();
+    eq.process_stereo(&mut processed);
+    assert_eq!(processed, original);
+
+    // Switching to non-flat and back to Flat restores bit-exact bypass
+    eq.set_bands([4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    assert!(!eq.is_bypass());
+    eq.set_bands([0.0; EQ_BAND_COUNT]);
+    assert!(eq.is_bypass());
+    let mut processed2 = original.clone();
+    eq.process_stereo(&mut processed2);
+    assert_eq!(processed2, original);
+}
+
+#[test]
+fn test_eq_boost_and_cut_frequency_response() {
+    let sr = 48_000;
+
+    // 1. Low-shelf band (63 Hz) tested at 40 Hz inside shelf passband
+    let low_input = generate_stereo_sine(40.0, sr, 4096, 0.25);
+    let low_base_rms = rms_left(&low_input, 1024);
+
+    let mut low_boost_eq = GraphicEq::new(sr);
+    low_boost_eq.set_bands([12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    let mut low_boosted = low_input.clone();
+    low_boost_eq.process_stereo(&mut low_boosted);
+    assert!(low_boosted.iter().all(|s| s.is_finite()));
+    let low_boost_rms = rms_left(&low_boosted, 1024);
+    assert!(
+        low_boost_rms > low_base_rms * 1.25,
+        "expected boosted 40 Hz RMS ({low_boost_rms}) > base ({low_base_rms})"
+    );
+
+    let mut low_cut_eq = GraphicEq::new(sr);
+    low_cut_eq.set_bands([-12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    let mut low_cut = low_input;
+    low_cut_eq.process_stereo(&mut low_cut);
+    assert!(low_cut.iter().all(|s| s.is_finite()));
+    let low_cut_rms = rms_left(&low_cut, 1024);
+    assert!(
+        low_cut_rms < low_base_rms * 0.5,
+        "expected cut 40 Hz RMS ({low_cut_rms}) < base ({low_base_rms})"
+    );
+
+    // 2. Peaking band (1 kHz) tested at center frequency 1000 Hz
+    let mid_input = generate_stereo_sine(1000.0, sr, 4096, 0.25);
+    let mid_base_rms = rms_left(&mid_input, 1024);
+
+    let mut mid_boost_eq = GraphicEq::new(sr);
+    mid_boost_eq.set_bands([0.0, 0.0, 0.0, 12.0, 0.0, 0.0, 0.0]);
+    let mut mid_boosted = mid_input.clone();
+    mid_boost_eq.process_stereo(&mut mid_boosted);
+    assert!(mid_boosted.iter().all(|s| s.is_finite()));
+    let mid_boost_rms = rms_left(&mid_boosted, 1024);
+    assert!(
+        mid_boost_rms > mid_base_rms * 1.8,
+        "expected boosted 1 kHz RMS ({mid_boost_rms}) > base ({mid_base_rms})"
+    );
+
+    let mut mid_cut_eq = GraphicEq::new(sr);
+    mid_cut_eq.set_bands([0.0, 0.0, 0.0, -12.0, 0.0, 0.0, 0.0]);
+    let mut mid_cut = mid_input;
+    mid_cut_eq.process_stereo(&mut mid_cut);
+    assert!(mid_cut.iter().all(|s| s.is_finite()));
+    let mid_cut_rms = rms_left(&mid_cut, 1024);
+    assert!(
+        mid_cut_rms < mid_base_rms * 0.35,
+        "expected cut 1 kHz RMS ({mid_cut_rms}) < base ({mid_base_rms})"
+    );
+}
+
+#[test]
+fn test_eq_nyquist_safety_and_sample_rate_change() {
+    let mut eq = GraphicEq::new(16_000);
+    // 16 kHz band exceeds Nyquist at 16 kHz sample rate and must safely bypass
+    eq.set_bands([3.0, 0.0, 2.0, 0.0, -2.0, 4.0, 12.0]);
+    let mut buf16 = generate_stereo_sine(1000.0, 16_000, 1024, 0.4);
+    eq.process_stereo(&mut buf16);
+    assert!(buf16.iter().all(|s| s.is_finite()));
+
+    eq.set_sample_rate(48_000);
+    assert_eq!(eq.sample_rate(), 48_000);
+    let mut buf48 = generate_stereo_sine(1000.0, 48_000, 1024, 0.4);
+    eq.process_stereo(&mut buf48);
+    assert!(buf48.iter().all(|s| s.is_finite()));
+}
+
+#[test]
+fn test_eq_config_custom_copy_on_edit_and_sanitize() {
+    let mut cfg = EqConfig {
+        preset: EqPreset::Warm,
+        custom_bands: [0.0; EQ_BAND_COUNT],
+    };
+    assert!(!cfg.is_flat());
+    cfg.adjust_band(3, 2.0);
+    assert_eq!(cfg.preset, EqPreset::Custom);
+    assert_eq!(cfg.custom_bands[0], 3.0);
+    assert_eq!(cfg.custom_bands[3], 2.0);
+
+    cfg.adjust_band(0, 99.0);
+    assert_eq!(cfg.custom_bands[0], EQ_MAX_DB);
+    cfg.adjust_band(0, -99.0);
+    assert_eq!(cfg.custom_bands[0], EQ_MIN_DB);
+    cfg.zero_band(0);
+    assert_eq!(cfg.custom_bands[0], 0.0);
+
+    let dirty = EqConfig {
+        preset: EqPreset::Custom,
+        custom_bands: [f32::NAN, f32::INFINITY, -25.0, 25.0, 0.01, -0.01, 3.0],
+    }
+    .sanitized();
+    assert_eq!(
+        dirty.custom_bands,
+        [0.0, 0.0, EQ_MIN_DB, EQ_MAX_DB, 0.0, 0.0, 3.0]
+    );
 }

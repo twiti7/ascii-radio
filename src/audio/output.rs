@@ -1,3 +1,4 @@
+use crate::audio::eq::{sanitize_bands, GraphicEq, EQ_BAND_COUNT};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, SampleRate, Stream, StreamConfig, SupportedStreamConfig};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -183,6 +184,8 @@ pub struct AudioSink {
     stream_error: Arc<AtomicBool>,
     callback_ticks: Arc<AtomicU64>,
     audio_generation: Arc<AtomicU64>,
+    eq_bands_bits: Arc<[AtomicU32; EQ_BAND_COUNT]>,
+    eq_generation: Arc<AtomicU64>,
 }
 
 impl AudioSink {
@@ -241,6 +244,21 @@ impl AudioSink {
         }
     }
 
+    pub fn clear_buffer_for_session(&self, session_id: u64) {
+        if let Ok(mut ring) = self.ring.lock() {
+            if self.active_session.load(Ordering::Acquire) != session_id {
+                return;
+            }
+            ring.clear();
+        }
+        if let Ok(mut vis) = self.vis_ring.lock() {
+            if self.active_session.load(Ordering::Acquire) != session_id {
+                return;
+            }
+            vis.clear();
+        }
+    }
+
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.volume_bits.load(Ordering::Relaxed))
     }
@@ -264,6 +282,22 @@ impl AudioSink {
 
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn set_eq_bands(&self, bands: [f32; EQ_BAND_COUNT]) {
+        let clean = sanitize_bands(bands);
+        for (slot, val) in self.eq_bands_bits.iter().zip(clean.iter()) {
+            slot.store(val.to_bits(), Ordering::Relaxed);
+        }
+        self.eq_generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn eq_bands(&self) -> [f32; EQ_BAND_COUNT] {
+        let mut out = [0.0_f32; EQ_BAND_COUNT];
+        for (dst, slot) in out.iter_mut().zip(self.eq_bands_bits.iter()) {
+            *dst = f32::from_bits(slot.load(Ordering::Relaxed));
+        }
+        out
     }
 
     /// Push interleaved stereo `f32` samples at `self.sample_rate` only if `session_id` is still active.
@@ -350,6 +384,8 @@ impl AudioOutput {
                 stream_error: Arc::new(AtomicBool::new(false)),
                 callback_ticks: Arc::new(AtomicU64::new(0)),
                 audio_generation: Arc::new(AtomicU64::new(0)),
+                eq_bands_bits: Arc::new(std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits()))),
+                eq_generation: Arc::new(AtomicU64::new(1)),
             }),
             stream: None,
             stream_id: Arc::new(AtomicU64::new(0)),
@@ -419,6 +455,8 @@ impl AudioOutput {
         let muted_cb = Arc::clone(&sink.muted);
         let paused_cb = Arc::clone(&sink.paused);
         let ticks_cb = Arc::clone(&sink.callback_ticks);
+        let eq_bands_cb = Arc::clone(&sink.eq_bands_bits);
+        let eq_gen_cb = Arc::clone(&sink.eq_generation);
 
         let err_flag = Arc::clone(&sink.stream_error);
         let err_fn = move |_err| {
@@ -442,6 +480,8 @@ impl AudioOutput {
                         &muted_cb,
                         &paused_cb,
                         &ticks_cb,
+                        &eq_bands_cb,
+                        &eq_gen_cb,
                         &mut cb_state,
                         |s, _| s,
                     );
@@ -461,6 +501,8 @@ impl AudioOutput {
                         &muted_cb,
                         &paused_cb,
                         &ticks_cb,
+                        &eq_bands_cb,
+                        &eq_gen_cb,
                         &mut cb_state,
                         |s, _| s as f64,
                     );
@@ -480,6 +522,8 @@ impl AudioOutput {
                         &muted_cb,
                         &paused_cb,
                         &ticks_cb,
+                        &eq_bands_cb,
+                        &eq_gen_cb,
                         &mut cb_state,
                         |s, _| (s.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32,
                     );
@@ -499,6 +543,8 @@ impl AudioOutput {
                         &muted_cb,
                         &paused_cb,
                         &ticks_cb,
+                        &eq_bands_cb,
+                        &eq_gen_cb,
                         &mut cb_state,
                         |s, rng| {
                             // Lightweight TPDF dither (+/- 1 LSB) for 16-bit PCM transparency
@@ -523,6 +569,8 @@ impl AudioOutput {
                         &muted_cb,
                         &paused_cb,
                         &ticks_cb,
+                        &eq_bands_cb,
+                        &eq_gen_cb,
                         &mut cb_state,
                         |s, _| ((s.clamp(-1.0, 1.0) as f64 * 0.5 + 0.5) * u32::MAX as f64) as u32,
                     );
@@ -542,6 +590,8 @@ impl AudioOutput {
                         &muted_cb,
                         &paused_cb,
                         &ticks_cb,
+                        &eq_bands_cb,
+                        &eq_gen_cb,
                         &mut cb_state,
                         |s, rng| {
                             let dither = rng.tpdf_lsb() / 32768.0;
@@ -815,6 +865,8 @@ struct CallbackState {
     last_l: f32,
     last_r: f32,
     rng: Xorshift32,
+    eq: GraphicEq,
+    eq_generation: u64,
 }
 
 impl CallbackState {
@@ -828,6 +880,8 @@ impl CallbackState {
             last_l: 0.0,
             last_r: 0.0,
             rng: Xorshift32(0x1357_9BDF),
+            eq: GraphicEq::new(sample_rate),
+            eq_generation: 0,
         }
     }
 }
@@ -842,6 +896,8 @@ fn fill_audio_callback<T: Copy>(
     muted: &AtomicBool,
     paused: &AtomicBool,
     callback_ticks: &AtomicU64,
+    eq_bands_bits: &[AtomicU32; EQ_BAND_COUNT],
+    eq_generation: &AtomicU64,
     state: &mut CallbackState,
     convert: fn(f32, &mut Xorshift32) -> T,
 ) {
@@ -897,6 +953,17 @@ fn fill_audio_callback<T: Copy>(
             stereo_buf[(valid_frames + fade_len) * 2..].fill(0.0);
         }
     }
+
+    let gen = eq_generation.load(Ordering::Acquire);
+    if gen != state.eq_generation {
+        let mut bands = [0.0_f32; EQ_BAND_COUNT];
+        for (dst, slot) in bands.iter_mut().zip(eq_bands_bits.iter()) {
+            *dst = f32::from_bits(slot.load(Ordering::Relaxed));
+        }
+        state.eq.set_bands(bands);
+        state.eq_generation = gen;
+    }
+    state.eq.process_stereo(stereo_buf);
 
     let target_gain = if is_paused || muted.load(Ordering::Relaxed) {
         0.0

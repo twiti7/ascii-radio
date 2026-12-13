@@ -1,4 +1,17 @@
+use ascii_radio::audio::analyzer::AudioAnalyzer;
+use ascii_radio::audio::engine::PlaybackState;
+use ascii_radio::audio::eq::{EqConfig, EqPreset};
+use ascii_radio::stations::Station;
 use ascii_radio::ui::font::{marquee_slice, render_big_text, FontStyle};
+use ascii_radio::ui::theme::{Theme, ThemeKind};
+use ascii_radio::ui::visualizer::VisualizerMode;
+use ascii_radio::ui::{
+    render_app, ActiveModal, InputField, StationFormState, StationListRow, TextFieldState,
+    UiSnapshot,
+};
+use ratatui::backend::TestBackend;
+use ratatui::widgets::ListState;
+use ratatui::Terminal;
 
 #[test]
 fn test_render_big_text_and_polish_diacritics() {
@@ -13,4 +26,159 @@ fn test_render_big_text_and_polish_diacritics() {
     // UTF-8 safe marquee truncation
     let scrolled = marquee_slice("Zażółć gęślą jaźń - Test Track", 12, 5);
     assert_eq!(scrolled.chars().count(), 12);
+}
+
+#[test]
+fn test_render_app_all_visualizers_themes_and_modals() {
+    let stations = vec![Station {
+        name: "Radio 357".to_string(),
+        url: "https://stream.radio357.pl/".to_string(),
+        country: "Poland".to_string(),
+        genre: "Eclectic".to_string(),
+        format: "MP3".to_string(),
+        favorite: true,
+    }];
+    let filtered_indices = vec![0];
+    let list_rows = vec![
+        StationListRow::Header {
+            country: "Poland".to_string(),
+            count: 1,
+        },
+        StationListRow::Station(0),
+    ];
+
+    let mut analyzer = AudioAnalyzer::new(44_100);
+    analyzer.process_stereo_slice(&[0.4, -0.4, 0.2, -0.2], true, 16, 0.033);
+
+    let vis_modes = [
+        VisualizerMode::SpectrumBars,
+        VisualizerMode::StereoVu,
+        VisualizerMode::MirrorBars,
+        VisualizerMode::RetroLed,
+        VisualizerMode::WaveformMiniVu,
+        VisualizerMode::EcoMinimal,
+    ];
+    let theme_kinds = [
+        ThemeKind::CyberNeon,
+        ThemeKind::RetroAmber,
+        ThemeKind::MatrixGreen,
+        ThemeKind::Synthwave,
+        ThemeKind::ClassicMono,
+    ];
+    let modals = [
+        ActiveModal::None,
+        ActiveModal::Help,
+        ActiveModal::Equalizer { selected_band: 3 },
+        ActiveModal::ConfirmDelete {
+            index: 0,
+            name: "Radio 357".to_string(),
+        },
+        ActiveModal::StationForm(StationFormState {
+            editing_index: Some(0),
+            active_field: InputField::Url,
+            url: TextFieldState::new("https://stream.radio357.pl/"),
+            name: TextFieldState::new("Radio 357"),
+            country: TextFieldState::new("Poland"),
+            genre: TextFieldState::new("Eclectic"),
+            error: None,
+        }),
+    ];
+
+    for (w, h) in [(120, 35), (48, 14)] {
+        for vis_mode in vis_modes {
+            for theme_kind in theme_kinds {
+                for ascii_only in [false, true] {
+                    let backend = TestBackend::new(w, h);
+                    let mut terminal = Terminal::new(backend).unwrap();
+                    let mut list_state = ListState::default();
+                    let snap = UiSnapshot {
+                        stations: &stations,
+                        filtered_indices: &filtered_indices,
+                        list_rows: &list_rows,
+                        selected_row_index: Some(1),
+                        country_filter: None,
+                        playing_index: Some(0),
+                        state: PlaybackState::Playing,
+                        track_title: "Artist - Track",
+                        icy_genre: "Eclectic",
+                        codec_info: "MP3",
+                        sample_rate: 44_100,
+                        channels: 2,
+                        bitrate_kbps: Some(128),
+                        output_format_label: "48.0kHz F32 2ch",
+                        elapsed_secs: 42,
+                        volume: 1.0,
+                        muted: false,
+                        search_active: false,
+                        search_query: "",
+                        vis_mode,
+                        font_style: if ascii_only {
+                            FontStyle::ClassicAscii
+                        } else {
+                            FontStyle::Block
+                        },
+                        eq_config: EqConfig {
+                            preset: EqPreset::Warm,
+                            custom_bands: [0.0; 7],
+                        },
+                        theme: Theme::from_kind(theme_kind, ascii_only),
+                        analyzer: &analyzer,
+                        tick: 7,
+                        modal: &ActiveModal::None,
+                        status_toast: Some("Playing"),
+                        last_error: None,
+                    };
+                    let mut geo = Default::default();
+                    terminal
+                        .draw(|frame| {
+                            geo = render_app(frame, &snap, &mut list_state);
+                        })
+                        .unwrap();
+                    assert!(geo.station_list_inner.width > 0);
+                    assert!(geo.visualizer_inner.width > 0);
+                }
+            }
+        }
+
+        for modal in &modals {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let mut list_state = ListState::default();
+            let snap = UiSnapshot {
+                stations: &stations,
+                filtered_indices: &filtered_indices,
+                list_rows: &list_rows,
+                selected_row_index: Some(1),
+                country_filter: None,
+                playing_index: None,
+                state: PlaybackState::Stopped,
+                track_title: "",
+                icy_genre: "",
+                codec_info: "",
+                sample_rate: 44_100,
+                channels: 2,
+                bitrate_kbps: None,
+                output_format_label: "48.0kHz F32 2ch",
+                elapsed_secs: 0,
+                volume: 1.0,
+                muted: false,
+                search_active: false,
+                search_query: "",
+                vis_mode: VisualizerMode::SpectrumBars,
+                font_style: FontStyle::Block,
+                eq_config: EqConfig::default(),
+                theme: Theme::from_kind(ThemeKind::CyberNeon, false),
+                analyzer: &analyzer,
+                tick: 0,
+                modal,
+                status_toast: None,
+                last_error: None,
+            };
+            terminal
+                .draw(|frame| {
+                    let _ = render_app(frame, &snap, &mut list_state);
+                })
+                .unwrap();
+        }
+    }
 }

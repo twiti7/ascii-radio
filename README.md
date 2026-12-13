@@ -21,8 +21,9 @@ A fast, lightweight, cross-platform terminal radio stream player written in pure
   5. `WAVE + MINI VU` — high-resolution Braille (or 7-bit ASCII) oscilloscope + compact L/R meters
   6. `ECO MINIMAL` — ultra-low-CPU mode (disables FFT, drops render rate to ~6–7 FPS)
 - **3 ASCII / Block Font Styles** (`f`): `BLOCK`, `ASCII` (7-bit), and `COMPACT`
+- **7-Band Graphic Equalizer** (`g`): live `63 Hz` – `16 kHz` (`-12` to `+12 dB`) biquad EQ with presets (`Flat`, `Bass Boost`, `Vocal / Radio`, `Warm`, `Bright`, `Late Night`) and persistent `Custom` tuning
 - **5 Color Themes** (`t`): `Cyber Neon`, `Retro Amber`, `Matrix Green`, `Synthwave`, and `Classic Mono`
-- **Persistent Preferences**: automatically remembers your last played station, volume, mute state, color theme, visualizer mode, and font style in `stations.json`
+- **Persistent Preferences**: automatically remembers your last played station, volume, mute state, EQ preset/custom bands, color theme, visualizer mode, and font style in `stations.json`
 - **Low CPU & Memory Footprint**: single ~3 MB stripped binary, no heavy async runtime, adaptive frame pacing (~4 FPS when stopped/idle)
 
 ---
@@ -104,6 +105,7 @@ ascii-radio [OPTIONS] [STREAM_URL]
 | `c` | Cycle country filter (`ALL` / country) |
 | `/` | Live search / filter stations |
 | `v` | Cycle VU meter / audio visualizer mode (1–6) |
+| `g` | Open 7-band Graphic Equalizer (`←/→` band, `↑/↓` dB, `p` preset, `0` zero, `r` flat) |
 | `t` | Cycle color theme (1–5) |
 | `f` | Cycle banner font (`BLOCK` / `ASCII` / `COMPACT`) |
 | `?` | Help overlay |
@@ -125,7 +127,11 @@ Both an object with optional `"settings"` and `"stations"`, as well as a plain `
     "font": "Block",
     "volume": 1.0,
     "muted": false,
-    "last_station_url": "https://stream.radio357.pl/"
+    "last_station_url": "https://stream.radio357.pl/",
+    "eq": {
+      "preset": "Flat",
+      "custom_bands": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    }
   },
   "stations": [
     {
@@ -196,6 +202,16 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 ### Privacy Policy
 
 `ascii-radio` does not collect, store, or transmit any telemetry, analytics, or personal data. Network connections are made only to the radio stream and playlist URLs selected or added by the user. Station lists and player preferences are stored locally on the user's machine in `stations.json`.
+
+---
+
+## Documentation
+
+- [Architecture Overview](docs/architecture.md) — module map, threading model, and audio/UI data flow
+- [Domain Glossary](GLOSSARY.md) — canonical project terminology
+- [Architecture Decision Records](docs/adr/) — key design choices and trade-offs
+- [Contributing & Releases](CONTRIBUTING.md) — build prerequisites, CI checks, and release process
+- [Changelog](CHANGELOG.md) — version history
 
 ---
 

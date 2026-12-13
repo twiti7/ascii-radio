@@ -1,3 +1,4 @@
+use ascii_radio::audio::eq::{EqConfig, EqPreset};
 use ascii_radio::stations::{
     derive_name_from_url, guess_format_from_url, normalized_country, resolve_default_stations_path,
     AppSettings, Station, StationStore,
@@ -67,13 +68,17 @@ fn test_settings_persistence_and_defaults() {
         volume: 0.72,
         muted: true,
         last_station_url: Some("https://stream.radio357.pl/".to_string()),
+        eq: EqConfig {
+            preset: EqPreset::Custom,
+            custom_bands: [4.0, 2.0, 0.0, -1.0, 1.5, 3.0, -2.0],
+        },
     };
     store.update_settings(custom.clone()).unwrap();
 
     let reloaded = StationStore::load_or_create(path.clone()).unwrap();
     assert_eq!(reloaded.settings, custom);
 
-    // Legacy "settings" without volume/muted/last_station_url should default cleanly
+    // Legacy "settings" without volume/muted/last_station_url/eq should default cleanly
     fs::write(
         &path,
         r#"{"settings":{"theme":"MatrixGreen","visualizer":"WaveformMiniVu","font":"Block"},"stations":[{"name":"Test","url":"https://example.com/a.mp3"}]}"#,
@@ -86,6 +91,7 @@ fn test_settings_persistence_and_defaults() {
     assert_eq!(legacy.settings.volume, 1.0);
     assert!(!legacy.settings.muted);
     assert_eq!(legacy.settings.last_station_url, None);
+    assert_eq!(legacy.settings.eq, EqConfig::default());
 
     // Object JSON without "settings" field should fall back to defaults cleanly
     fs::write(

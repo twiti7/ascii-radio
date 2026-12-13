@@ -4,6 +4,7 @@ pub mod visualizer;
 
 use crate::audio::analyzer::AudioAnalyzer;
 use crate::audio::engine::PlaybackState;
+use crate::audio::eq::{EqConfig, EqPreset, EQ_BAND_COUNT, EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB};
 use crate::stations::{normalized_country, Station};
 use crate::ui::font::{marquee_slice, render_big_text, FontStyle};
 use crate::ui::theme::Theme;
@@ -148,6 +149,7 @@ pub enum ActiveModal {
     None,
     StationForm(StationFormState),
     ConfirmDelete { index: usize, name: String },
+    Equalizer { selected_band: usize },
     Help,
 }
 
@@ -173,6 +175,7 @@ pub struct UiSnapshot<'a> {
     pub search_query: &'a str,
     pub vis_mode: VisualizerMode,
     pub font_style: FontStyle,
+    pub eq_config: EqConfig,
     pub theme: Theme,
     pub analyzer: &'a AudioAnalyzer,
     pub tick: usize,
@@ -229,6 +232,9 @@ pub fn render_app(
         ActiveModal::StationForm(form) => render_station_form_modal(frame, area, form, &snap.theme),
         ActiveModal::ConfirmDelete { name, .. } => {
             render_delete_modal(frame, area, name, &snap.theme)
+        }
+        ActiveModal::Equalizer { selected_band } => {
+            render_eq_modal(frame, area, *selected_band, snap.eq_config, &snap.theme)
         }
         ActiveModal::Help => render_help_modal(frame, area, &snap.theme),
     }
@@ -778,14 +784,29 @@ fn render_now_playing(frame: &mut Frame<'_>, area: Rect, snap: &UiSnapshot<'_>) 
 }
 
 fn render_visualizer_pane(frame: &mut Frame<'_>, area: Rect, snap: &UiSnapshot<'_>) -> Rect {
-    let title = format!(" AUDIO METER [v] {} ", snap.vis_mode.label());
+    let eq_label = if snap.eq_config.is_flat() && snap.eq_config.preset == EqPreset::Flat {
+        "Flat".to_string()
+    } else {
+        snap.eq_config.preset.label().to_string()
+    };
+    let eq_color = if snap.eq_config.is_flat() {
+        snap.theme.muted
+    } else {
+        snap.theme.accent
+    };
     let block = Block::default()
-        .title(Span::styled(
-            title,
-            Style::default()
-                .fg(snap.theme.primary)
-                .add_modifier(Modifier::BOLD),
-        ))
+        .title(Line::from(vec![
+            Span::styled(
+                format!(" AUDIO METER [v] {} ", snap.vis_mode.label()),
+                Style::default()
+                    .fg(snap.theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" [g] EQ: {} ", eq_label),
+                Style::default().fg(eq_color).add_modifier(Modifier::BOLD),
+            ),
+        ]))
         .borders(Borders::ALL)
         .border_type(snap.theme.border_type())
         .border_style(Style::default().fg(snap.theme.primary));
@@ -800,7 +821,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, snap: &UiSnapshot<'_>) {
     let help = if snap.search_active {
         " [Type] Filter stations  [Up/Down] Select  [Enter] Play  [Esc] Cancel filter "
     } else {
-        " [Enter]Play [Space]Pause [s]Stop [+/-]Vol [m]Mute [c]Country [a]Add [p]Paste [e]Edit [d]Del [*]Fav [/]Find [v]VU [t]Theme [f]Font [?]Help [q]Quit "
+        " [Enter]Play [Space]Pause [s]Stop [+/-]Vol [m]Mute [c]Country [a]Add [p]Paste [e]Edit [d]Del [*]Fav [/]Find [v]VU [g]EQ [t]Theme [f]Font [?]Help [q]Quit "
     };
     let line = Line::from(Span::styled(
         truncate_chars(help, area.width as usize),
@@ -960,8 +981,158 @@ fn render_delete_modal(frame: &mut Frame<'_>, area: Rect, name: &str, theme: &Th
     frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
 }
 
+fn render_eq_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    selected_band: usize,
+    eq_config: EqConfig,
+    theme: &Theme,
+) {
+    let rect = centered_rect(area.width.clamp(46, 66), area.height.clamp(14, 21), area);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .title(Span::styled(
+            " 7-BAND GRAPHIC EQUALIZER (-12..+12 dB) ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(theme.border_type())
+        .border_style(Style::default().fg(theme.accent));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    if inner.width < 24 || inner.height < 8 {
+        return;
+    }
+
+    let bands = eq_config.active_bands();
+    let bypass_note = if eq_config.is_flat() { " (Bypass)" } else { "" };
+    let preset_line = Line::from(vec![
+        Span::styled("Preset: ", Style::default().fg(theme.muted)),
+        Span::styled(
+            format!("< {} >{}", eq_config.preset.label(), bypass_note),
+            Style::default()
+                .fg(if eq_config.is_flat() {
+                    theme.text
+                } else {
+                    theme.accent
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]);
+
+    let col_w = ((inner.width as usize).saturating_sub(2) / EQ_BAND_COUNT).clamp(5, 8);
+    let total_w = col_w * EQ_BAND_COUNT;
+    let left_pad = (inner.width as usize).saturating_sub(total_w) / 2;
+
+    let mut lines = vec![preset_line, Line::raw("")];
+
+    // Signed dB values row
+    let mut val_spans = vec![Span::raw(" ".repeat(left_pad))];
+    for (i, &db) in bands.iter().enumerate() {
+        let txt = if db.abs() < 0.05 {
+            "  0".to_string()
+        } else if (db - db.round()).abs() < 0.05 {
+            format!("{:+3}", db.round() as i32)
+        } else {
+            format!("{db:+.1}")
+        };
+        let cell = format!("{txt:^width$}", width = col_w);
+        let style = if i == selected_band {
+            Style::default()
+                .fg(theme.highlight_fg)
+                .bg(theme.highlight_bg)
+                .add_modifier(Modifier::BOLD)
+        } else if db > 0.05 {
+            Style::default().fg(theme.vu_low)
+        } else if db < -0.05 {
+            Style::default().fg(theme.secondary)
+        } else {
+            Style::default().fg(theme.muted)
+        };
+        val_spans.push(Span::styled(cell, style));
+    }
+    lines.push(Line::from(val_spans));
+
+    // Vertical faders
+    let track_rows = (inner.height as usize).saturating_sub(6).clamp(5, 9);
+    let mid_row = track_rows / 2;
+    let thumb_glyph = if theme.ascii_only { "###" } else { "███" };
+    let fill_glyph = if theme.ascii_only { " # " } else { " █ " };
+    let zero_glyph = if theme.ascii_only { "-+-" } else { "─┼─" };
+    let rail_glyph = if theme.ascii_only { " | " } else { " │ " };
+
+    for r in 0..track_rows {
+        let mut row_spans = vec![Span::raw(" ".repeat(left_pad))];
+        for (i, &db) in bands.iter().enumerate() {
+            let norm = ((EQ_MAX_DB - db) / (EQ_MAX_DB - EQ_MIN_DB)).clamp(0.0, 1.0);
+            let thumb_row = (norm * (track_rows - 1) as f32).round() as usize;
+            let in_fill = (r < mid_row && r > thumb_row) || (r > mid_row && r < thumb_row);
+            let (glyph, color) = if r == thumb_row {
+                let c = if i == selected_band {
+                    theme.accent
+                } else {
+                    theme.primary
+                };
+                (thumb_glyph, c)
+            } else if in_fill {
+                let c = if db > 6.0 {
+                    theme.vu_high
+                } else if db > 0.05 {
+                    theme.vu_mid
+                } else {
+                    theme.secondary
+                };
+                (fill_glyph, c)
+            } else if r == mid_row {
+                (zero_glyph, theme.muted)
+            } else {
+                (rail_glyph, theme.muted)
+            };
+            let cell = format!("{glyph:^width$}", width = col_w);
+            let mut style = Style::default().fg(color);
+            if i == selected_band {
+                style = style.bg(theme.highlight_bg);
+            }
+            row_spans.push(Span::styled(cell, style));
+        }
+        lines.push(Line::from(row_spans));
+    }
+
+    // Frequency labels row
+    let mut lbl_spans = vec![Span::raw(" ".repeat(left_pad))];
+    for (i, &label) in EQ_BAND_LABELS.iter().enumerate() {
+        let cell = format!("{label:^width$}", width = col_w);
+        let style = if i == selected_band {
+            Style::default()
+                .fg(theme.accent)
+                .bg(theme.highlight_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text)
+        };
+        lbl_spans.push(Span::styled(cell, style));
+    }
+    lines.push(Line::from(lbl_spans));
+    lines.push(Line::raw(""));
+
+    let help_text = if theme.ascii_only {
+        "[<-/->] Band  [Up/Dn] +/-1dB  [p] Preset  [0] Zero  [r] Flat  [Esc] Close"
+    } else {
+        "[←/→] Band  [↑/↓] ±1dB  [p] Preset  [0] Zero  [r] Flat  [Esc] Close"
+    };
+    lines.push(Line::from(Span::styled(
+        truncate_chars(help_text, inner.width as usize),
+        Style::default().fg(theme.secondary),
+    )));
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
-    let rect = centered_rect(area.width.clamp(42, 68), area.height.clamp(12, 22), area);
+    let rect = centered_rect(area.width.clamp(42, 68), area.height.clamp(12, 23), area);
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .title(Span::styled(
@@ -987,6 +1158,7 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         ("c", "Cycle country filter"),
         ("/", "Live search / filter stations"),
         ("v", "Cycle 6 VU meter / spectrum modes"),
+        ("g", "7-band Graphic Equalizer & presets"),
         ("t / f", "Cycle 5 themes / 3 ASCII fonts"),
         ("q / Ctrl+C", "Quit"),
     ];

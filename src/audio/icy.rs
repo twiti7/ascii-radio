@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+const MAX_LEGACY_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_LEGACY_HEADER_LINES: usize = 128;
+
 #[derive(Debug, Clone, Default)]
 pub struct IcyHeaders {
     pub name: Option<String>,
@@ -80,6 +83,41 @@ pub fn open_icy_stream(
     }
 }
 
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let mut line = Vec::with_capacity(128);
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Failed reading header: {e}")),
+        };
+        if available.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if line.len() + take > max_bytes {
+                return Err("HTTP header line too long".to_string());
+            }
+            line.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+        }
+        let len = available.len();
+        if line.len() + len > max_bytes {
+            return Err("HTTP header line too long".to_string());
+        }
+        line.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
 fn open_legacy_shoutcast_v1(url: &str) -> Result<IcyStream, String> {
     let rest = url
         .strip_prefix("http://")
@@ -88,6 +126,9 @@ fn open_legacy_shoutcast_v1(url: &str) -> Result<IcyStream, String> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
+    if host_port.contains(['\r', '\n', '\0']) || path.contains(['\r', '\n', '\0']) {
+        return Err("Invalid control characters in stream URL".to_string());
+    }
     let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
         (h, p.parse::<u16>().unwrap_or(80))
     } else {
@@ -123,10 +164,8 @@ fn open_legacy_shoutcast_v1(url: &str) -> Result<IcyStream, String> {
         .map_err(|e| format!("Failed writing request: {e}"))?;
 
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|e| format!("Failed reading status line: {e}"))?;
+    let status_line = read_line_bounded(&mut reader, MAX_LEGACY_HEADER_LINE_BYTES)?
+        .ok_or_else(|| "Unexpected EOF reading status line".to_string())?;
 
     let upper = status_line.to_ascii_uppercase();
     if !(upper.starts_with("ICY 200") || (upper.starts_with("HTTP/") && upper.contains(" 200"))) {
@@ -134,17 +173,15 @@ fn open_legacy_shoutcast_v1(url: &str) -> Result<IcyStream, String> {
     }
 
     let mut headers = IcyHeaders::default();
-    loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("Failed reading header: {e}"))?;
-        if n == 0 {
-            break;
-        }
+    let mut header_count = 0usize;
+    while let Some(line) = read_line_bounded(&mut reader, MAX_LEGACY_HEADER_LINE_BYTES)? {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_LEGACY_HEADER_LINES {
+            return Err("Too many HTTP response headers".to_string());
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
