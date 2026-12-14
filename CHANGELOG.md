@@ -6,9 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-14
+
+### Added
+
+- Toggleable car-radio / Hi-Fi **Loudness** contour (`l` on the main screen or inside the EQ modal) with dynamic volume-aware Fletcher–Munson bass (`110 Hz`) and treble (`8.5 kHz`) shelving filters, header/footer/modal status indicators, and persistent `eq.loudness` state in `stations.json`.
+- Zero-allocation stereo-linked `PeakLimiter` (`0.94` ceiling, instant attack, `25 ms` hold, `180 ms` release) ahead of `soft_limit` in `fill_audio_callback` to eliminate low-frequency bass clipping and inter-cycle gain ripple on hot broadcast streams.
+- Regression tests for high-sample-rate (`192 kHz` / `384 kHz`) EQ precision, Loudness contour & volume scaling, and `>50 dB` SNR non-clipping bass output (`tests/audio_tests.rs`).
+
 ### Changed
 
 - Optimize **Playback Session** startup with lazy on-demand probe recording in `SharedPreloadReader`, direct zero-alloc buffer rendering in **Visualizer Modes**, preallocated FFT scratch + cached frequency bin mapping, O(N) MPEG-TS demuxing, slice-based HLS `BytePipe` reads, bounds-check-free `SincResampler` convolution, adaptive decoder sleep when `AudioRing` is mostly full, and zero-redraw idle TUI polling.
+- Upgrade the 7-band Graphic Equalizer (`src/audio/eq.rs`) to `f64` biquads, place outer low/high shelf crossover midpoints at `100 Hz` and `10 kHz` so `63 Hz` and `10–16 kHz` sit cleanly in passbands, widen peaking `Q` to `0.85`, retune EQ presets for clearer tonal separation, and compute exact transfer-function peak headroom (`StereoBiquad::magnitude_sq`) aware of app volume headroom.
 
 ## [0.1.3] - 2026-12-13
 
@@ -48,7 +57,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Headless diagnostic flags: `--probe <url>`, `--check-stations`, and `--audio-info`.
 - SignPath code signing policy, Windows Authenticode signing in CI releases, and Homebrew tap automation.
 
-[Unreleased]: https://github.com/twiti7/ascii-radio/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/twiti7/ascii-radio/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/twiti7/ascii-radio/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/twiti7/ascii-radio/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/twiti7/ascii-radio/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/twiti7/ascii-radio/releases/tag/v0.1.1

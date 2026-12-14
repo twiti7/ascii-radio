@@ -360,7 +360,10 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, snap: &UiSnapshot<'_>) {
                         .fg(snap.theme.accent)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("v0.1", Style::default().fg(snap.theme.muted)),
+                Span::styled(
+                    concat!("v", env!("CARGO_PKG_VERSION")),
+                    Style::default().fg(snap.theme.muted),
+                ),
             ])),
             cols[0],
         );
@@ -794,6 +797,16 @@ fn render_visualizer_pane(frame: &mut Frame<'_>, area: Rect, snap: &UiSnapshot<'
     } else {
         snap.theme.accent
     };
+    let loud_label = if snap.eq_config.loudness {
+        " [l] LOUD: ON "
+    } else {
+        " [l] LOUD: OFF "
+    };
+    let loud_color = if snap.eq_config.loudness {
+        snap.theme.live_badge
+    } else {
+        snap.theme.muted
+    };
     let block = Block::default()
         .title(Line::from(vec![
             Span::styled(
@@ -805,6 +818,10 @@ fn render_visualizer_pane(frame: &mut Frame<'_>, area: Rect, snap: &UiSnapshot<'
             Span::styled(
                 format!(" [g] EQ: {} ", eq_label),
                 Style::default().fg(eq_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                loud_label,
+                Style::default().fg(loud_color).add_modifier(Modifier::BOLD),
             ),
         ]))
         .borders(Borders::ALL)
@@ -821,7 +838,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, snap: &UiSnapshot<'_>) {
     let help = if snap.search_active {
         " [Type] Filter stations  [Up/Down] Select  [Enter] Play  [Esc] Cancel filter "
     } else {
-        " [Enter]Play [Space]Pause [s]Stop [+/-]Vol [m]Mute [c]Country [a]Add [p]Paste [e]Edit [d]Del [*]Fav [/]Find [v]VU [g]EQ [t]Theme [f]Font [?]Help [q]Quit "
+        " [Enter]Play [Space]Pause [s]Stop [+/-]Vol [m]Mute [c]Country [a]Add [p]Paste [e]Edit [d]Del [*]Fav [/]Find [v]VU [g]EQ [l]Loud [t]Theme [f]Font [?]Help [q]Quit "
     };
     let line = Line::from(Span::styled(
         truncate_chars(help, area.width as usize),
@@ -1008,7 +1025,21 @@ fn render_eq_modal(
     }
 
     let bands = eq_config.active_bands();
-    let bypass_note = if eq_config.is_flat() { " (Bypass)" } else { "" };
+    let bypass_note = if eq_config.is_bypass() {
+        " (Bypass)"
+    } else {
+        ""
+    };
+    let (loud_badge, loud_style) = if eq_config.loudness {
+        (
+            "[ON]",
+            Style::default()
+                .fg(theme.live_badge)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        ("[OFF]", Style::default().fg(theme.muted))
+    };
     let preset_line = Line::from(vec![
         Span::styled("Preset: ", Style::default().fg(theme.muted)),
         Span::styled(
@@ -1021,6 +1052,8 @@ fn render_eq_modal(
                 })
                 .add_modifier(Modifier::BOLD),
         ),
+        Span::styled("    Loudness: ", Style::default().fg(theme.muted)),
+        Span::styled(loud_badge, loud_style),
     ]);
 
     let col_w = ((inner.width as usize).saturating_sub(2) / EQ_BAND_COUNT).clamp(5, 8);
@@ -1119,9 +1152,9 @@ fn render_eq_modal(
     lines.push(Line::raw(""));
 
     let help_text = if theme.ascii_only {
-        "[<-/->] Band  [Up/Dn] +/-1dB  [p] Preset  [0] Zero  [r] Flat  [Esc] Close"
+        "[<-/->]Band [Up/Dn]+/-1dB [p]Preset [l]Loud [0]Zero [r]Flat"
     } else {
-        "[←/→] Band  [↑/↓] ±1dB  [p] Preset  [0] Zero  [r] Flat  [Esc] Close"
+        "[←/→]Band [↑/↓]±1dB [p]Preset [l]Loud [0]Zero [r]Flat [Esc]"
     };
     lines.push(Line::from(Span::styled(
         truncate_chars(help_text, inner.width as usize),
@@ -1132,7 +1165,7 @@ fn render_eq_modal(
 }
 
 fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
-    let rect = centered_rect(area.width.clamp(42, 68), area.height.clamp(12, 23), area);
+    let rect = centered_rect(area.width.clamp(42, 68), area.height.clamp(12, 24), area);
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .title(Span::styled(
@@ -1159,6 +1192,7 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         ("/", "Live search / filter stations"),
         ("v", "Cycle 6 VU meter / spectrum modes"),
         ("g", "7-band Graphic Equalizer & presets"),
+        ("l", "Toggle Loudness contour (dynamic bass/treble)"),
         ("t / f", "Cycle 5 themes / 3 ASCII fonts"),
         ("q / Ctrl+C", "Quit"),
     ];

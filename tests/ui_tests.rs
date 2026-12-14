@@ -128,6 +128,7 @@ fn test_render_app_all_visualizers_themes_and_modals() {
                         eq_config: EqConfig {
                             preset: EqPreset::Warm,
                             custom_bands: [0.0; 7],
+                            loudness: true,
                         },
                         theme: Theme::from_kind(theme_kind, ascii_only),
                         analyzer: &analyzer,

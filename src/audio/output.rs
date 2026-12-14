@@ -189,6 +189,7 @@ pub struct AudioSink {
     callback_ticks: Arc<AtomicU64>,
     audio_generation: Arc<AtomicU64>,
     eq_bands_bits: Arc<[AtomicU32; EQ_BAND_COUNT]>,
+    eq_loudness: Arc<AtomicBool>,
     eq_generation: Arc<AtomicU64>,
 }
 
@@ -296,6 +297,19 @@ impl AudioSink {
         self.eq_generation.fetch_add(1, Ordering::Release);
     }
 
+    pub fn set_eq(&self, bands: [f32; EQ_BAND_COUNT], loudness: bool) {
+        let clean = sanitize_bands(bands);
+        for (slot, val) in self.eq_bands_bits.iter().zip(clean.iter()) {
+            slot.store(val.to_bits(), Ordering::Relaxed);
+        }
+        self.eq_loudness.store(loudness, Ordering::Relaxed);
+        self.eq_generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn is_eq_loudness(&self) -> bool {
+        self.eq_loudness.load(Ordering::Relaxed)
+    }
+
     pub fn eq_bands(&self) -> [f32; EQ_BAND_COUNT] {
         let mut out = [0.0_f32; EQ_BAND_COUNT];
         for (dst, slot) in out.iter_mut().zip(self.eq_bands_bits.iter()) {
@@ -392,6 +406,7 @@ impl AudioOutput {
                 callback_ticks: Arc::new(AtomicU64::new(0)),
                 audio_generation: Arc::new(AtomicU64::new(0)),
                 eq_bands_bits: Arc::new(std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits()))),
+                eq_loudness: Arc::new(AtomicBool::new(false)),
                 eq_generation: Arc::new(AtomicU64::new(1)),
             }),
             stream: None,
@@ -463,6 +478,7 @@ impl AudioOutput {
         let paused_cb = Arc::clone(&sink.paused);
         let ticks_cb = Arc::clone(&sink.callback_ticks);
         let eq_bands_cb = Arc::clone(&sink.eq_bands_bits);
+        let eq_loudness_cb = Arc::clone(&sink.eq_loudness);
         let eq_gen_cb = Arc::clone(&sink.eq_generation);
 
         let err_flag = Arc::clone(&sink.stream_error);
@@ -488,6 +504,7 @@ impl AudioOutput {
                         &paused_cb,
                         &ticks_cb,
                         &eq_bands_cb,
+                        &eq_loudness_cb,
                         &eq_gen_cb,
                         &mut cb_state,
                         |s, _| s,
@@ -509,6 +526,7 @@ impl AudioOutput {
                         &paused_cb,
                         &ticks_cb,
                         &eq_bands_cb,
+                        &eq_loudness_cb,
                         &eq_gen_cb,
                         &mut cb_state,
                         |s, _| s as f64,
@@ -530,6 +548,7 @@ impl AudioOutput {
                         &paused_cb,
                         &ticks_cb,
                         &eq_bands_cb,
+                        &eq_loudness_cb,
                         &eq_gen_cb,
                         &mut cb_state,
                         |s, _| (s.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32,
@@ -551,6 +570,7 @@ impl AudioOutput {
                         &paused_cb,
                         &ticks_cb,
                         &eq_bands_cb,
+                        &eq_loudness_cb,
                         &eq_gen_cb,
                         &mut cb_state,
                         |s, rng| {
@@ -577,6 +597,7 @@ impl AudioOutput {
                         &paused_cb,
                         &ticks_cb,
                         &eq_bands_cb,
+                        &eq_loudness_cb,
                         &eq_gen_cb,
                         &mut cb_state,
                         |s, _| ((s.clamp(-1.0, 1.0) as f64 * 0.5 + 0.5) * u32::MAX as f64) as u32,
@@ -598,6 +619,7 @@ impl AudioOutput {
                         &paused_cb,
                         &ticks_cb,
                         &eq_bands_cb,
+                        &eq_loudness_cb,
                         &eq_gen_cb,
                         &mut cb_state,
                         |s, rng| {
@@ -847,6 +869,56 @@ pub fn soft_limit(x: f32) -> f32 {
     }
 }
 
+/// Zero-allocation stereo-linked peak limiter with instant attack, 25 ms hold, and ~180 ms release.
+/// Reduces gain cleanly above 0.94 so transient peaks do not hit `soft_limit` waveshaping and
+/// sustained low-frequency bass notes hold steady without inter-cycle gain ripple.
+pub struct PeakLimiter {
+    gain: f32,
+    release_coeff: f32,
+    hold_samples: u32,
+    hold_remaining: u32,
+}
+
+impl PeakLimiter {
+    const LIMITER_CEILING: f32 = 0.94;
+
+    pub fn new(sample_rate: u32) -> Self {
+        let sr = sample_rate.max(8000);
+        let tau_samples = (sr as f32 * 0.180).max(1.0);
+        let release_coeff = 1.0 - (-1.0 / tau_samples).exp();
+        Self {
+            gain: 1.0,
+            release_coeff,
+            hold_samples: (sr / 40).max(1),
+            hold_remaining: 0,
+        }
+    }
+
+    #[inline]
+    pub fn process_frame(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let peak = l.abs().max(r.abs());
+        let target = if peak > Self::LIMITER_CEILING {
+            Self::LIMITER_CEILING / peak
+        } else {
+            1.0
+        };
+        if target < self.gain {
+            self.gain = target;
+            self.hold_remaining = self.hold_samples;
+        } else if self.gain < 1.0 && peak * self.gain >= Self::LIMITER_CEILING * 0.98 {
+            self.hold_remaining = self.hold_samples;
+        } else if self.hold_remaining > 0 {
+            self.hold_remaining -= 1;
+        } else if self.gain < 1.0 {
+            self.gain += (target - self.gain) * self.release_coeff;
+            if (1.0 - self.gain) < 1e-5 {
+                self.gain = 1.0;
+            }
+        }
+        (l * self.gain, r * self.gain)
+    }
+}
+
 struct Xorshift32(u32);
 
 impl Xorshift32 {
@@ -874,6 +946,7 @@ struct CallbackState {
     rng: Xorshift32,
     eq: GraphicEq,
     eq_generation: u64,
+    limiter: PeakLimiter,
 }
 
 impl CallbackState {
@@ -889,6 +962,7 @@ impl CallbackState {
             rng: Xorshift32(0x1357_9BDF),
             eq: GraphicEq::new(sample_rate),
             eq_generation: 0,
+            limiter: PeakLimiter::new(sample_rate),
         }
     }
 }
@@ -904,6 +978,7 @@ fn fill_audio_callback<T: Copy>(
     paused: &AtomicBool,
     callback_ticks: &AtomicU64,
     eq_bands_bits: &[AtomicU32; EQ_BAND_COUNT],
+    eq_loudness: &AtomicBool,
     eq_generation: &AtomicU64,
     state: &mut CallbackState,
     convert: fn(f32, &mut Xorshift32) -> T,
@@ -961,6 +1036,7 @@ fn fill_audio_callback<T: Copy>(
         }
     }
 
+    let raw_vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
     let gen = eq_generation.load(Ordering::Acquire);
     if gen != state.eq_generation {
         let mut bands = [0.0_f32; EQ_BAND_COUNT];
@@ -968,28 +1044,39 @@ fn fill_audio_callback<T: Copy>(
             *dst = f32::from_bits(slot.load(Ordering::Relaxed));
         }
         state.eq.set_bands(bands);
+        state.eq.set_loudness(eq_loudness.load(Ordering::Relaxed));
         state.eq_generation = gen;
     }
+    state.eq.set_loudness_volume(raw_vol);
     state.eq.process_stereo(stereo_buf);
 
     let target_gain = if is_paused || muted.load(Ordering::Relaxed) {
         0.0
     } else {
-        perceptual_gain(f32::from_bits(volume_bits.load(Ordering::Relaxed)))
+        perceptual_gain(raw_vol)
     };
 
-    // Apply click-free smoothed gain & transparent soft limiting
+    // Apply click-free smoothed gain, peak limiting, & transparent soft limiting
     if (state.current_gain - target_gain).abs() < 1e-5 && (target_gain - 1.0).abs() < 1e-5 {
         state.current_gain = 1.0;
-        for s in stereo_buf.iter_mut() {
-            *s = soft_limit(*s);
+        for f in 0..frames {
+            let idx = f * 2;
+            let (l, r) = state
+                .limiter
+                .process_frame(stereo_buf[idx], stereo_buf[idx + 1]);
+            stereo_buf[idx] = soft_limit(l);
+            stereo_buf[idx + 1] = soft_limit(r);
         }
     } else {
         for f in 0..frames {
             state.current_gain += (target_gain - state.current_gain) * state.gain_coeff;
             let idx = f * 2;
-            stereo_buf[idx] = soft_limit(stereo_buf[idx] * state.current_gain);
-            stereo_buf[idx + 1] = soft_limit(stereo_buf[idx + 1] * state.current_gain);
+            let (l, r) = state.limiter.process_frame(
+                stereo_buf[idx] * state.current_gain,
+                stereo_buf[idx + 1] * state.current_gain,
+            );
+            stereo_buf[idx] = soft_limit(l);
+            stereo_buf[idx + 1] = soft_limit(r);
         }
         if (state.current_gain - target_gain).abs() < 1e-5 {
             state.current_gain = target_gain;

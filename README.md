@@ -21,9 +21,9 @@ A fast, lightweight, cross-platform terminal radio stream player written in pure
   5. `WAVE + MINI VU` — high-resolution Braille (or 7-bit ASCII) oscilloscope + compact L/R meters
   6. `ECO MINIMAL` — ultra-low-CPU mode (disables FFT, drops render rate to ~6–7 FPS)
 - **3 ASCII / Block Font Styles** (`f`): `BLOCK`, `ASCII` (7-bit), and `COMPACT`
-- **7-Band Graphic Equalizer** (`g`): live `63 Hz` – `16 kHz` (`-12` to `+12 dB`) biquad EQ with presets (`Flat`, `Bass Boost`, `Vocal / Radio`, `Warm`, `Bright`, `Late Night`) and persistent `Custom` tuning
+- **7-Band Graphic Equalizer (`g`) & Loudness (`l`)**: live `63 Hz` – `16 kHz` (`-12` to `+12 dB`) `f64` biquad EQ with presets (`Flat`, `Bass Boost`, `Vocal / Radio`, `Warm`, `Bright`, `Late Night`), persistent `Custom` tuning, toggleable dynamic volume-aware Loudness contour, and stereo peak limiting
 - **5 Color Themes** (`t`): `Cyber Neon`, `Retro Amber`, `Matrix Green`, `Synthwave`, and `Classic Mono`
-- **Persistent Preferences**: automatically remembers your last played station, volume, mute state, EQ preset/custom bands, color theme, visualizer mode, and font style in `stations.json`
+- **Persistent Preferences**: automatically remembers your last played station, volume, mute state, EQ preset/custom bands/loudness, color theme, visualizer mode, and font style in `stations.json`
 - **Low CPU & Memory Footprint**: single ~3 MB stripped binary, no heavy async runtime, adaptive frame pacing (~4 FPS when stopped/idle)
 
 ---
@@ -105,7 +105,8 @@ ascii-radio [OPTIONS] [STREAM_URL]
 | `c` | Cycle country filter (`ALL` / country) |
 | `/` | Live search / filter stations |
 | `v` | Cycle VU meter / audio visualizer mode (1–6) |
-| `g` | Open 7-band Graphic Equalizer (`←/→` band, `↑/↓` dB, `p` preset, `0` zero, `r` flat) |
+| `g` | Open 7-band Graphic Equalizer (`←/→` band, `↑/↓` dB, `p` preset, `l` loud, `0` zero, `r` flat) |
+| `l` | Toggle dynamic Loudness contour (bass/treble compensation) |
 | `t` | Cycle color theme (1–5) |
 | `f` | Cycle banner font (`BLOCK` / `ASCII` / `COMPACT`) |
 | `?` | Help overlay |
@@ -130,7 +131,8 @@ Both an object with optional `"settings"` and `"stations"`, as well as a plain `
     "last_station_url": "https://stream.radio357.pl/",
     "eq": {
       "preset": "Flat",
-      "custom_bands": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+      "custom_bands": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      "loudness": false
     }
   },
   "stations": [
@@ -176,7 +178,7 @@ The repository includes ready-to-use WinGet manifests and helper batch scripts f
 - `winget-scripts\winget-aktualizuj.bat` — automates subsequent version upgrades after a new `vX.Y.Z` GitHub Release is published (and once the initial package PR has been merged into `microsoft/winget-pkgs`). Run it directly or pass the version number:
 
   ```bat
-  winget-scripts\winget-aktualizuj.bat 0.1.3
+  winget-scripts\winget-aktualizuj.bat 0.1.4
   ```
 
   The script downloads `ascii-radio-<version>-x86_64-pc-windows-msvc.zip`, computes its `SHA256` hash, writes the updated manifest under `winget-scripts\manifests\`, and submits a new Pull Request.

@@ -71,6 +71,7 @@ fn test_settings_persistence_and_defaults() {
         eq: EqConfig {
             preset: EqPreset::Custom,
             custom_bands: [4.0, 2.0, 0.0, -1.0, 1.5, 3.0, -2.0],
+            loudness: true,
         },
     };
     store.update_settings(custom.clone()).unwrap();
