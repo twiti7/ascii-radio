@@ -744,9 +744,8 @@ fn decode_continuous_stream(
     cancel: &Arc<AtomicBool>,
     bytes_counter: &AtomicU64,
 ) -> Result<(), String> {
-    // Buffer initial bytes so if the hinted probe fails we can retry with an empty Hint without losing the stream start
+    // Record initial probe bytes lazily on-demand so if the hinted probe fails we can rewind and re-probe without hint
     let shared = SharedPreloadReader::new(reader, 24 * 1024);
-    let _ = shared.preload();
 
     let mss = MediaSourceStream::new(
         Box::new(ReadOnlySource::new(shared.clone())),
@@ -758,12 +757,17 @@ fn decode_continuous_stream(
         &FormatOptions::default(),
         &MetadataOptions::default(),
     ) {
-        Ok(p) => p,
+        Ok(p) => {
+            shared.finish_recording();
+            p
+        }
         Err(first_err) => {
             shared.rewind_preload();
-            let mss_retry =
-                MediaSourceStream::new(Box::new(ReadOnlySource::new(shared)), Default::default());
-            crate::audio::aac::get_probe_registry()
+            let mss_retry = MediaSourceStream::new(
+                Box::new(ReadOnlySource::new(shared.clone())),
+                Default::default(),
+            );
+            let p = crate::audio::aac::get_probe_registry()
                 .format(
                     &Hint::new(),
                     mss_retry,
@@ -772,7 +776,9 @@ fn decode_continuous_stream(
                 )
                 .map_err(|second_err| {
                     format!("Unsupported or unreadable stream format ({first_err} / {second_err})")
-                })?
+                })?;
+            shared.finish_recording();
+            p
         }
     };
     let mut format = probed.format;
@@ -1036,7 +1042,7 @@ impl<R: Read> Read for SyncAlignReader<R> {
     }
 }
 
-/// Buffers the initial `limit` bytes so if a hinted probe fails we can rewind and re-probe without hint.
+/// Records initial probe bytes lazily (up to `limit`) so a failed hinted probe can rewind and retry without pre-buffering upfront.
 #[derive(Clone)]
 struct SharedPreloadReader {
     inner: Arc<Mutex<PreloadReader>>,
@@ -1047,6 +1053,7 @@ struct PreloadReader {
     buf: Vec<u8>,
     pos: usize,
     limit: usize,
+    recording: bool,
 }
 
 impl SharedPreloadReader {
@@ -1054,49 +1061,57 @@ impl SharedPreloadReader {
         Self {
             inner: Arc::new(Mutex::new(PreloadReader {
                 inner,
-                buf: Vec::with_capacity(limit),
+                buf: Vec::new(),
                 pos: 0,
                 limit,
+                recording: true,
             })),
         }
     }
 
-    fn preload(&self) -> io::Result<()> {
-        let mut guard = self.inner.lock().unwrap();
-        let mut tmp = [0u8; 4096];
-        while guard.buf.len() < guard.limit {
-            let want = tmp.len().min(guard.limit - guard.buf.len());
-            match guard.inner.read(&mut tmp[..want]) {
-                Ok(0) => break,
-                Ok(n) => guard.buf.extend_from_slice(&tmp[..n]),
-                Err(e) => {
-                    if guard.buf.is_empty() {
-                        return Err(e);
-                    }
-                    break;
-                }
+    fn finish_recording(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.recording = false;
+            if guard.pos >= guard.buf.len() {
+                guard.buf.clear();
+                guard.buf.shrink_to_fit();
+                guard.pos = 0;
             }
         }
-        Ok(())
     }
 
     fn rewind_preload(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.pos = 0;
+            guard.recording = false;
         }
     }
 }
 
 impl Read for SharedPreloadReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("PreloadReader lock poisoned"))?;
         if guard.pos < guard.buf.len() {
             let n = out.len().min(guard.buf.len() - guard.pos);
             out[..n].copy_from_slice(&guard.buf[guard.pos..guard.pos + n]);
             guard.pos += n;
+            if !guard.recording && guard.pos >= guard.buf.len() {
+                guard.buf.clear();
+                guard.buf.shrink_to_fit();
+                guard.pos = 0;
+            }
             return Ok(n);
         }
-        guard.inner.read(out)
+        let n = guard.inner.read(out)?;
+        if n > 0 && guard.recording && guard.buf.len() < guard.limit {
+            let take = n.min(guard.limit - guard.buf.len());
+            guard.buf.extend_from_slice(&out[..take]);
+            guard.pos = guard.buf.len();
+        }
+        Ok(n)
     }
 }
 
@@ -1283,7 +1298,6 @@ fn probe_and_decode_frames(
     hint: Hint,
 ) -> Result<(String, u32, u16), String> {
     let shared = SharedPreloadReader::new(reader, 24 * 1024);
-    let _ = shared.preload();
 
     let mss = MediaSourceStream::new(
         Box::new(ReadOnlySource::new(shared.clone())),
@@ -1295,19 +1309,26 @@ fn probe_and_decode_frames(
         &FormatOptions::default(),
         &MetadataOptions::default(),
     ) {
-        Ok(p) => p,
+        Ok(p) => {
+            shared.finish_recording();
+            p
+        }
         Err(first_err) => {
             shared.rewind_preload();
-            let mss_retry =
-                MediaSourceStream::new(Box::new(ReadOnlySource::new(shared)), Default::default());
-            crate::audio::aac::get_probe_registry()
+            let mss_retry = MediaSourceStream::new(
+                Box::new(ReadOnlySource::new(shared.clone())),
+                Default::default(),
+            );
+            let p = crate::audio::aac::get_probe_registry()
                 .format(
                     &Hint::new(),
                     mss_retry,
                     &FormatOptions::default(),
                     &MetadataOptions::default(),
                 )
-                .map_err(|second_err| format!("Probe failed ({first_err} / {second_err})"))?
+                .map_err(|second_err| format!("Probe failed ({first_err} / {second_err})"))?;
+            shared.finish_recording();
+            p
         }
     };
 

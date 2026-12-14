@@ -1058,3 +1058,97 @@ fn test_eq_config_custom_copy_on_edit_and_sanitize() {
         [0.0, 0.0, EQ_MIN_DB, EQ_MAX_DB, 0.0, 0.0, 3.0]
     );
 }
+
+#[test]
+fn test_mpegts_large_multi_packet_chunk_with_resync() {
+    let mut pat = [0xFF_u8; 188];
+    pat[0] = 0x47;
+    pat[1] = 0x40;
+    pat[2] = 0x00;
+    pat[3] = 0x10;
+    pat[4] = 0x00;
+    pat[5] = 0x00;
+    pat[6] = 0xB0;
+    pat[7] = 13;
+    pat[8..13].copy_from_slice(&[0x00, 0x01, 0xC1, 0x00, 0x00]);
+    pat[13] = 0x00;
+    pat[14] = 0x01;
+    pat[15] = 0xE1;
+    pat[16] = 0x00;
+
+    let mut pmt = [0xFF_u8; 188];
+    pmt[0] = 0x47;
+    pmt[1] = 0x41;
+    pmt[2] = 0x00;
+    pmt[3] = 0x10;
+    pmt[4] = 0x00;
+    pmt[5] = 0x02;
+    pmt[6] = 0xB0;
+    pmt[7] = 18;
+    pmt[8..15].copy_from_slice(&[0x00, 0x01, 0xC1, 0x00, 0x00, 0xE1, 0x01]);
+    pmt[15] = 0xF0;
+    pmt[16] = 0x00;
+    pmt[17] = 0x0F;
+    pmt[18] = 0xE1;
+    pmt[19] = 0x01;
+    pmt[20] = 0xF0;
+    pmt[21] = 0x00;
+
+    let make_pes = |payload: &[u8]| {
+        let mut pkt = [0x00_u8; 188];
+        pkt[0] = 0x47;
+        pkt[1] = 0x41;
+        pkt[2] = 0x01;
+        pkt[3] = 0x10;
+        pkt[4] = 0x00;
+        pkt[5] = 0x00;
+        pkt[6] = 0x01;
+        pkt[7] = 0xC0;
+        pkt[8] = 0x00;
+        pkt[9] = 0x00;
+        pkt[10] = 0x80;
+        pkt[11] = 0x00;
+        pkt[12] = 0x00;
+        pkt[13..13 + payload.len()].copy_from_slice(payload);
+        pkt
+    };
+
+    let p1 = make_pes(b"CHUNK_ONE_");
+    let p2 = make_pes(b"CHUNK_TWO_");
+
+    // Leading garbage (non-0x47), PAT, PMT, PES1, and first half of PES2 in one push
+    let mut chunk1 = vec![0x12, 0x34, 0x56, 0x78];
+    chunk1.extend_from_slice(&pat);
+    chunk1.extend_from_slice(&pmt);
+    chunk1.extend_from_slice(&p1);
+    chunk1.extend_from_slice(&p2[..90]);
+
+    let mut demux = MpegTsAudioDemuxer::new();
+    let mut out = Vec::new();
+    demux.push(&chunk1, &mut out);
+    assert!(out.starts_with(b"CHUNK_ONE_"));
+
+    // Second half of PES2 arrives in the next push
+    demux.push(&p2[90..], &mut out);
+    assert!(out.windows(10).any(|w| w == b"CHUNK_TWO_"));
+}
+
+#[test]
+fn test_analyzer_cached_bin_map_resize_and_sample_rate_change() {
+    let mut analyzer = AudioAnalyzer::new(44_100);
+    let sine44 = generate_stereo_sine(1000.0, 44_100, FFT_SIZE, 0.6);
+
+    analyzer.process_stereo_slice(&sine44, true, 16, 0.033);
+    assert!(analyzer.bars[..16].iter().any(|&v| v > 0.1));
+
+    // Resize bar count
+    analyzer.process_stereo_slice(&sine44, true, 32, 0.033);
+    assert!(analyzer.bars[..32].iter().any(|&v| v > 0.1));
+
+    // Change sample rate and process again
+    analyzer.set_sample_rate(48_000);
+    let sine48 = generate_stereo_sine(2500.0, 48_000, FFT_SIZE, 0.6);
+    analyzer.process_stereo_slice(&sine48, true, 24, 0.033);
+    assert!(analyzer.bars[..24].iter().all(|v| v.is_finite()));
+    assert!(analyzer.bars[..24].iter().any(|&v| v > 0.1));
+}

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Optimize **Playback Session** startup with lazy on-demand probe recording in `SharedPreloadReader`, direct zero-alloc buffer rendering in **Visualizer Modes**, preallocated FFT scratch + cached frequency bin mapping, O(N) MPEG-TS demuxing, slice-based HLS `BytePipe` reads, bounds-check-free `SincResampler` convolution, adaptive decoder sleep when `AudioRing` is mostly full, and zero-redraw idle TUI polling.
+
 ## [0.1.3] - 2026-12-13
 
 ### Added

@@ -21,27 +21,32 @@ impl MpegTsAudioDemuxer {
     pub fn push(&mut self, data: &[u8], out: &mut Vec<u8>) {
         self.pending.extend_from_slice(data);
 
-        loop {
+        let mut pos = 0usize;
+        let len = self.pending.len();
+        while len - pos >= 188 {
             // Re-sync to 0x47
-            if self.pending.len() < 188 {
-                break;
-            }
-            if self.pending[0] != 0x47 {
-                if let Some(pos) = self.pending.iter().position(|&b| b == 0x47) {
-                    self.pending.drain(..pos);
-                    if self.pending.len() < 188 {
+            if self.pending[pos] != 0x47 {
+                if let Some(sync_off) = self.pending[pos..].iter().position(|&b| b == 0x47) {
+                    pos += sync_off;
+                    if len - pos < 188 {
                         break;
                     }
                 } else {
-                    self.pending.clear();
+                    pos = len;
                     break;
                 }
             }
 
             let mut pkt = [0u8; 188];
-            pkt.copy_from_slice(&self.pending[..188]);
-            self.pending.drain(..188);
+            pkt.copy_from_slice(&self.pending[pos..pos + 188]);
+            pos += 188;
             self.process_packet(&pkt, out);
+        }
+
+        if pos >= len {
+            self.pending.clear();
+        } else if pos > 0 {
+            self.pending.drain(..pos);
         }
     }
 

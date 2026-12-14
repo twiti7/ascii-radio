@@ -119,13 +119,13 @@ impl SincResampler {
             let c1 = &self.table[p0 + 1];
 
             let start_frame = i_base - (HALF_TAPS - 1);
+            let win = &self.work[start_frame * 2..(start_frame + TAPS) * 2];
             let mut sum_l = 0.0_f32;
             let mut sum_r = 0.0_f32;
-            for k in 0..TAPS {
-                let w = c0[k] + (c1[k] - c0[k]) * alpha;
-                let idx = (start_frame + k) * 2;
-                sum_l += self.work[idx] * w;
-                sum_r += self.work[idx + 1] * w;
+            for ((&w0, &w1), frame) in c0.iter().zip(c1.iter()).zip(win.as_chunks::<2>().0.iter()) {
+                let w = w0 + (w1 - w0) * alpha;
+                sum_l += frame[0] * w;
+                sum_r += frame[1] * w;
             }
             self.out_buf.push(sum_l);
             self.out_buf.push(sum_r);
