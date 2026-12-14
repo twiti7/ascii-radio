@@ -72,7 +72,7 @@ fn main() {
         match inspect_default_audio_output() {
             Ok(info) => {
                 println!(
-                    "Device:        {}\nSample Rate:   {} Hz\nChannels:      {}\nSample Format: {}\nOutput Label:  {}\nAAC Decoder:   Fraunhofer FDK-AAC (AAC-LC / HE-AAC v1 SBR / HE-AAC v2 PS)\nResampler:     32-tap Kaiser windowed sinc (phase-interpolated, bit-exact passthrough when rates match)\nVolume & Gain: Quadratic perceptual curve (100% = unity), soft-knee limiter, TPDF dither on 16-bit PCM",
+                    "Device:        {}\nSample Rate:   {} Hz\nChannels:      {}\nSample Format: {}\nOutput Label:  {}\nAAC Decoder:   Fraunhofer FDK-AAC (AAC-LC / HE-AAC v1 SBR / HE-AAC v2 PS)\nResampler:     32-tap Kaiser windowed sinc (phase-interpolated, bit-exact passthrough when rates match)\nEqualizer:     7-band f64 biquad graphic EQ (63 Hz - 16 kHz) + dynamic Loudness contour\nVolume & Gain: Quadratic perceptual curve (100% = unity), stereo peak limiter + soft-knee limiter, TPDF dither on 16-bit PCM",
                     info.device_name,
                     info.sample_rate,
                     info.channels,

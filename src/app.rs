@@ -725,6 +725,16 @@ impl App {
             KeyCode::Char('g') | KeyCode::Char('G') => {
                 self.modal = ActiveModal::Equalizer { selected_band: 0 };
             }
+            KeyCode::Char('l') | KeyCode::Char('L') => {
+                let enabled = self.eq_config.toggle_loudness();
+                self.player.set_eq(self.eq_config);
+                self.persist_ui_settings();
+                self.set_toast(if enabled {
+                    "Loudness: ON"
+                } else {
+                    "Loudness: OFF"
+                });
+            }
             KeyCode::Char('t') | KeyCode::Char('T') => {
                 self.theme_kind = self.theme_kind.next();
                 self.persist_ui_settings();
@@ -796,8 +806,13 @@ impl App {
                     KeyCode::Left | KeyCode::Char('h') => {
                         band = band.checked_sub(1).unwrap_or(EQ_BAND_COUNT - 1);
                     }
-                    KeyCode::Right | KeyCode::Char('l') => {
+                    KeyCode::Right => {
                         band = (band + 1) % EQ_BAND_COUNT;
+                    }
+                    KeyCode::Char('l') | KeyCode::Char('L') => {
+                        self.eq_config.toggle_loudness();
+                        self.player.set_eq(self.eq_config);
+                        persist_now = true;
                     }
                     KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('+') | KeyCode::Char('=') => {
                         self.eq_config.adjust_band(band, 1.0);

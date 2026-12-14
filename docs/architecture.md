@@ -24,7 +24,7 @@ flowchart LR
 
     subgraph Realtime["OS Audio Callback (Non-blocking)"]
         AudioRing -->|"try_lock() pop_slice"| Callback["fill_audio_callback"]
-        Callback -->|"Gain, soft_limit, dither"| Device["OS Sound Device (CPAL)"]
+        Callback -->|"EQ, Loudness, PeakLimiter, soft_limit, dither"| Device["OS Sound Device (CPAL)"]
         Callback -->|"try_lock() push_stereo"| VisRing["VisRing"]
     end
 
@@ -50,8 +50,8 @@ flowchart LR
 |---|---|
 | `src/audio/mod.rs` | Audio module exports |
 | `src/audio/engine.rs` | `PlayerHandle`, coordinator thread, **Playback Session** lifecycle, **Live Pause**, `TaggedEvent` session filtering, headless `probe_stream_url` |
-| `src/audio/eq.rs` | `GraphicEq`, `EqConfig`, `EqPreset`: 7-band (`63 Hz`–`16 kHz`) cascaded stereo biquad EQ with auto-headroom preamp and bit-exact flat bypass |
-| `src/audio/output.rs` | `AudioOutput` (`cpal::Stream`), `AudioSink`, `AudioRing`, `VisRing`, `OutputWatchdog`, non-blocking `fill_audio_callback` (lock-free 7-band EQ, perceptual gain, `soft_limit`, TPDF dither) |
+| `src/audio/eq.rs` | `GraphicEq`, `EqConfig`, `EqPreset`: 7-band (`63 Hz`–`16 kHz`) `f64` cascaded stereo biquad EQ + dynamic volume-aware Loudness contour (`110 Hz` / `8.5 kHz`), exact transfer-function peak headroom preamp, and bit-exact bypass |
+| `src/audio/output.rs` | `AudioOutput` (`cpal::Stream`), `AudioSink`, `AudioRing`, `VisRing`, `OutputWatchdog`, non-blocking `fill_audio_callback` (lock-free 7-band EQ & Loudness sync, perceptual gain, stereo-linked `PeakLimiter` with 25 ms hold / 180 ms release, `soft_limit`, TPDF dither) |
 | `src/audio/playlist.rs` | **Source Resolution** across `.pls`, `.m3u`, `.m3u8`, and `.xspf` (up to 3 nested hops) |
 | `src/audio/icy.rs` | `open_icy_stream` (`ureq` + raw `TcpStream` HTTP/1.0 fallback for legacy Shoutcast v1 `ICY 200 OK`) and `IcyDemuxReader` (`icy-metaint` metadata stripping & `StreamTitle` updates) |
 | `src/audio/hls.rs` | HLS master variant selection (`select_hls_variant`), media playlist parsing, continuous `BytePipe` feeder (stripping leading ID3v2 headers), and fMP4 HLS loop |
@@ -64,7 +64,7 @@ flowchart LR
 
 | File | Responsibility |
 |---|---|
-| `src/ui/mod.rs` | Layout geometry, station list, now-playing header, modals (add/edit/delete/help), toast notifications, mouse hit-testing |
+| `src/ui/mod.rs` | Layout geometry, station list, now-playing header, modals (add/edit/delete/equalizer/help), Loudness indicators, toast notifications, mouse hit-testing |
 | `src/ui/visualizer.rs` | Six **Visualizer Modes** (`SpectrumBars`, `StereoVu`, `MirrorBars`, `RetroLed`, `WaveformMiniVu`, `EcoMinimal`) |
 | `src/ui/theme.rs` | Five color palettes (`CyberNeon`, `RetroAmber`, `MatrixGreen`, `Synthwave`, `ClassicMono`) with `--ascii` border support |
 | `src/ui/font.rs` | Three bitmap banner fonts (`Block`, `ClassicAscii`, `Compact`), Polish/accented character normalization, UTF-8 safe marquee scrolling |
@@ -73,7 +73,7 @@ flowchart LR
 
 | File | Coverage |
 |---|---|
-| `tests/audio_tests.rs` | FFT/decay analysis, HLS/ID3v2/playlist parsing, ICY demuxing, MPEG-TS demuxing, FDK-AAC/Symphonia registries, `SincResampler`, `AudioRing`/`VisRing`/`OutputWatchdog`, `PlayerHandle` lifecycle |
+| `tests/audio_tests.rs` | FFT/decay analysis, HLS/ID3v2/playlist parsing, ICY demuxing, MPEG-TS demuxing, FDK-AAC/Symphonia registries, `SincResampler`, `GraphicEq`/Loudness/`PeakLimiter`, `AudioRing`/`VisRing`/`OutputWatchdog`, `PlayerHandle` lifecycle |
 | `tests/stations_tests.rs` | Object/array JSON roundtrips, settings defaults/migration, URL name/format derivation, portable vs OS config path resolution |
 | `tests/ui_tests.rs` | Big-text bitmap rendering, Polish diacritics normalization, UTF-8 safe marquee slicing |
 
@@ -95,7 +95,7 @@ flowchart LR
 
 4. **Real-time CPAL audio callback (`fill_audio_callback` in `src/audio/output.rs`)**:
    - Runs on the OS audio thread without blocking or heap allocation for typical buffer sizes (uses a stack `[f32; 4096]` scratch buffer up to 2048 stereo frames).
-   - Accesses `AudioRing` and `VisRing` exclusively via `try_lock()`, picks up 7-band EQ updates via lock-free `AtomicU32` + generation counter (`GraphicEq`), applies a 64-frame fade-out on underrun/pause, smooths gain changes (~12 ms time constant) with quadratic perceptual volume (`vol^2` for `0.0..=1.0`, linear boost up to `1.5`), limits peaks smoothly above `0.96` (`soft_limit`), and applies TPDF dither when outputting 16-bit PCM.
+   - Accesses `AudioRing` and `VisRing` exclusively via `try_lock()`, picks up 7-band EQ and Loudness updates via lock-free `AtomicU32`/`AtomicBool` + generation counter (`GraphicEq`), applies a 64-frame fade-out on underrun/pause, smooths gain changes (~12 ms time constant) with quadratic perceptual volume (`vol^2` for `0.0..=1.0`, linear boost up to `1.5`), tracks peaks with stereo-linked `PeakLimiter` (25 ms hold / 180 ms release) ahead of `soft_limit` above `0.96`, and applies TPDF dither when outputting 16-bit PCM.
 
 ## Related Documentation
 

@@ -305,7 +305,7 @@ impl PlayerHandle {
     }
 
     pub fn set_eq(&self, eq: EqConfig) {
-        self.sink.set_eq_bands(eq.active_bands());
+        self.sink.set_eq(eq.active_bands(), eq.loudness);
     }
 
     pub fn volume(&self) -> f32 {

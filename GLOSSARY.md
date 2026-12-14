@@ -15,7 +15,7 @@ The persistent library holding the user's **Stations** and **Preferences**, loca
 _Avoid_: Config file, playlist file, database
 
 **Preferences**:
-Saved user settings—color theme, **Visualizer Mode**, banner font style, volume, mute state, and last-played **Station**—stored in the **Station Store**.
+Saved user settings—color theme, **Visualizer Mode**, banner font style, volume, mute state, equalizer and loudness settings, and last-played **Station**—stored in the **Station Store**.
 _Avoid_: Options, profile, app config
 
 ### Playback & Streaming

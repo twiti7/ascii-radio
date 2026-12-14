@@ -10,7 +10,8 @@ use ascii_radio::audio::hls::{
 use ascii_radio::audio::icy::{open_icy_stream, IcyDemuxReader};
 use ascii_radio::audio::mpegts::MpegTsAudioDemuxer;
 use ascii_radio::audio::output::{
-    perceptual_gain, soft_limit, AudioOutput, AudioRing, OutputWatchdog, RecoveryAction, VisRing,
+    perceptual_gain, soft_limit, AudioOutput, AudioRing, OutputWatchdog, PeakLimiter,
+    RecoveryAction, VisRing,
 };
 use ascii_radio::audio::playlist::{
     is_hls_content, parse_plain_m3u, parse_pls, parse_xspf, resolve_relative_url,
@@ -960,8 +961,9 @@ fn test_eq_flat_is_bit_exact_bypass() {
 fn test_eq_boost_and_cut_frequency_response() {
     let sr = 48_000;
 
-    // 1. Low-shelf band (63 Hz) tested at 40 Hz inside shelf passband
+    // 1. Low-shelf band (63 Hz) tested at 40 Hz inside shelf passband (relative to 1 kHz ref)
     let low_input = generate_stereo_sine(40.0, sr, 4096, 0.25);
+    let ref_1k = generate_stereo_sine(1000.0, sr, 4096, 0.25);
     let low_base_rms = rms_left(&low_input, 1024);
 
     let mut low_boost_eq = GraphicEq::new(sr);
@@ -970,10 +972,16 @@ fn test_eq_boost_and_cut_frequency_response() {
     low_boost_eq.process_stereo(&mut low_boosted);
     assert!(low_boosted.iter().all(|s| s.is_finite()));
     let low_boost_rms = rms_left(&low_boosted, 1024);
+
+    low_boost_eq.reset_state();
+    let mut low_ref_1k = ref_1k.clone();
+    low_boost_eq.process_stereo(&mut low_ref_1k);
+    let low_ref_1k_rms = rms_left(&low_ref_1k, 1024);
     assert!(
-        low_boost_rms > low_base_rms * 1.25,
-        "expected boosted 40 Hz RMS ({low_boost_rms}) > base ({low_base_rms})"
+        low_boost_rms > low_ref_1k_rms * 2.5,
+        "expected boosted 40 Hz RMS ({low_boost_rms}) > 2.5 * 1kHz ref ({low_ref_1k_rms})"
     );
+    assert!(low_boosted.iter().all(|s| s.abs() < 0.95));
 
     let mut low_cut_eq = GraphicEq::new(sr);
     low_cut_eq.set_bands([-12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
@@ -986,24 +994,29 @@ fn test_eq_boost_and_cut_frequency_response() {
         "expected cut 40 Hz RMS ({low_cut_rms}) < base ({low_base_rms})"
     );
 
-    // 2. Peaking band (1 kHz) tested at center frequency 1000 Hz
-    let mid_input = generate_stereo_sine(1000.0, sr, 4096, 0.25);
-    let mid_base_rms = rms_left(&mid_input, 1024);
+    // 2. Peaking band (1 kHz) tested at 1000 Hz against 100 Hz reference
+    let mid_base_rms = rms_left(&ref_1k, 1024);
+    let ref_100 = generate_stereo_sine(100.0, sr, 4096, 0.25);
 
     let mut mid_boost_eq = GraphicEq::new(sr);
     mid_boost_eq.set_bands([0.0, 0.0, 0.0, 12.0, 0.0, 0.0, 0.0]);
-    let mut mid_boosted = mid_input.clone();
+    let mut mid_boosted = ref_1k.clone();
     mid_boost_eq.process_stereo(&mut mid_boosted);
     assert!(mid_boosted.iter().all(|s| s.is_finite()));
     let mid_boost_rms = rms_left(&mid_boosted, 1024);
+
+    mid_boost_eq.reset_state();
+    let mut mid_ref_100 = ref_100;
+    mid_boost_eq.process_stereo(&mut mid_ref_100);
+    let mid_ref_100_rms = rms_left(&mid_ref_100, 1024);
     assert!(
-        mid_boost_rms > mid_base_rms * 1.8,
-        "expected boosted 1 kHz RMS ({mid_boost_rms}) > base ({mid_base_rms})"
+        mid_boost_rms > mid_ref_100_rms * 3.0,
+        "expected boosted 1 kHz RMS ({mid_boost_rms}) > 3.0 * 100 Hz ref ({mid_ref_100_rms})"
     );
 
     let mut mid_cut_eq = GraphicEq::new(sr);
     mid_cut_eq.set_bands([0.0, 0.0, 0.0, -12.0, 0.0, 0.0, 0.0]);
-    let mut mid_cut = mid_input;
+    let mut mid_cut = ref_1k.clone();
     mid_cut_eq.process_stereo(&mut mid_cut);
     assert!(mid_cut.iter().all(|s| s.is_finite()));
     let mid_cut_rms = rms_left(&mid_cut, 1024);
@@ -1011,6 +1024,117 @@ fn test_eq_boost_and_cut_frequency_response() {
         mid_cut_rms < mid_base_rms * 0.35,
         "expected cut 1 kHz RMS ({mid_cut_rms}) < base ({mid_base_rms})"
     );
+
+    // 3. Low-shelf (63 Hz slider) tested right at 63 Hz against 1 kHz reference
+    let hz63_input = generate_stereo_sine(63.0, sr, 4096, 0.25);
+    let hz63_base_rms = rms_left(&hz63_input, 1024);
+
+    let mut hz63_boost_eq = GraphicEq::new(sr);
+    hz63_boost_eq.set_bands([12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    let mut hz63_boosted = hz63_input.clone();
+    hz63_boost_eq.process_stereo(&mut hz63_boosted);
+    assert!(hz63_boosted.iter().all(|s| s.is_finite()));
+    let hz63_boost_rms = rms_left(&hz63_boosted, 1024);
+    assert!(
+        hz63_boost_rms > low_ref_1k_rms * 2.5,
+        "expected boosted 63 Hz RMS ({hz63_boost_rms}) > 2.5 * 1kHz ref ({low_ref_1k_rms})"
+    );
+    assert!(hz63_boosted.iter().all(|s| s.abs() < 0.95));
+
+    let mut hz63_cut_eq = GraphicEq::new(sr);
+    hz63_cut_eq.set_bands([-12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    let mut hz63_cut = hz63_input.clone();
+    hz63_cut_eq.process_stereo(&mut hz63_cut);
+    assert!(hz63_cut.iter().all(|s| s.is_finite()));
+    let hz63_cut_rms = rms_left(&hz63_cut, 1024);
+    assert!(
+        hz63_cut_rms < hz63_base_rms * 0.45,
+        "expected cut 63 Hz RMS ({hz63_cut_rms}) < 0.45 * base ({hz63_base_rms})"
+    );
+
+    // 4. BassBoost preset tilts 63 Hz strongly above 1 kHz (> +6 dB) without clipping
+    let mut bass_preset_eq = GraphicEq::new(sr);
+    bass_preset_eq.set_bands(EqPreset::BassBoost.preset_bands().unwrap());
+    let mut hz63_preset = hz63_input;
+    bass_preset_eq.process_stereo(&mut hz63_preset);
+    let hz63_preset_rms = rms_left(&hz63_preset, 1024);
+    bass_preset_eq.reset_state();
+    let mut preset_ref_1k = ref_1k.clone();
+    bass_preset_eq.process_stereo(&mut preset_ref_1k);
+    let preset_ref_1k_rms = rms_left(&preset_ref_1k, 1024);
+    assert!(
+        hz63_preset_rms > preset_ref_1k_rms * 2.0,
+        "expected BassBoost 63 Hz RMS ({hz63_preset_rms}) > 2.0 * 1kHz ref ({preset_ref_1k_rms})"
+    );
+    assert!(hz63_preset.iter().all(|s| s.abs() < 0.95));
+
+    // 5. High-shelf (16k slider) tested at 12 kHz against 1 kHz reference
+    let hi_input = generate_stereo_sine(12_000.0, sr, 4096, 0.25);
+    let hi_base_rms = rms_left(&hi_input, 1024);
+
+    let mut hi_boost_eq = GraphicEq::new(sr);
+    hi_boost_eq.set_bands([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0]);
+    let mut hi_boosted = hi_input.clone();
+    hi_boost_eq.process_stereo(&mut hi_boosted);
+    assert!(hi_boosted.iter().all(|s| s.is_finite()));
+    let hi_boost_rms = rms_left(&hi_boosted, 1024);
+
+    hi_boost_eq.reset_state();
+    let mut hi_ref_1k = ref_1k;
+    hi_boost_eq.process_stereo(&mut hi_ref_1k);
+    let hi_ref_1k_rms = rms_left(&hi_ref_1k, 1024);
+    assert!(
+        hi_boost_rms > hi_ref_1k_rms * 2.2,
+        "expected boosted 12 kHz RMS ({hi_boost_rms}) > 2.2 * 1kHz ref ({hi_ref_1k_rms})"
+    );
+
+    let mut hi_cut_eq = GraphicEq::new(sr);
+    hi_cut_eq.set_bands([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -12.0]);
+    let mut hi_cut = hi_input;
+    hi_cut_eq.process_stereo(&mut hi_cut);
+    assert!(hi_cut.iter().all(|s| s.is_finite()));
+    let hi_cut_rms = rms_left(&hi_cut, 1024);
+    assert!(
+        hi_cut_rms < hi_base_rms * 0.5,
+        "expected cut 12 kHz RMS ({hi_cut_rms}) < 0.5 * base ({hi_base_rms})"
+    );
+}
+
+#[test]
+fn test_eq_high_sample_rate_precision() {
+    for (sr, frames) in [(192_000_u32, 4096 * 4), (384_000_u32, 4096 * 8)] {
+        let skip = frames / 2;
+        let input = generate_stereo_sine(63.0, sr, frames, 0.25);
+        let ref_1k = generate_stereo_sine(1000.0, sr, frames, 0.25);
+        let base_rms = rms_left(&input, skip);
+
+        let mut boost_eq = GraphicEq::new(sr);
+        boost_eq.set_bands([12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut boosted = input.clone();
+        boost_eq.process_stereo(&mut boosted);
+        assert!(boosted.iter().all(|s| s.is_finite()));
+        let boost_rms = rms_left(&boosted, skip);
+
+        boost_eq.reset_state();
+        let mut ref_out = ref_1k;
+        boost_eq.process_stereo(&mut ref_out);
+        let ref_rms = rms_left(&ref_out, skip);
+        assert!(
+            boost_rms > ref_rms * 2.5,
+            "at {sr} Hz expected boosted 63 Hz RMS ({boost_rms}) > 2.5 * 1kHz ref ({ref_rms})"
+        );
+
+        let mut cut_eq = GraphicEq::new(sr);
+        cut_eq.set_bands([-12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut cut = input;
+        cut_eq.process_stereo(&mut cut);
+        assert!(cut.iter().all(|s| s.is_finite()));
+        let cut_rms = rms_left(&cut, skip);
+        assert!(
+            cut_rms < base_rms * 0.45,
+            "at {sr} Hz expected cut 63 Hz RMS ({cut_rms}) < 0.45 * base ({base_rms})"
+        );
+    }
 }
 
 #[test]
@@ -1034,11 +1158,13 @@ fn test_eq_config_custom_copy_on_edit_and_sanitize() {
     let mut cfg = EqConfig {
         preset: EqPreset::Warm,
         custom_bands: [0.0; EQ_BAND_COUNT],
+        loudness: false,
     };
     assert!(!cfg.is_flat());
+    assert!(!cfg.is_bypass());
     cfg.adjust_band(3, 2.0);
     assert_eq!(cfg.preset, EqPreset::Custom);
-    assert_eq!(cfg.custom_bands[0], 3.0);
+    assert_eq!(cfg.custom_bands[0], 5.0);
     assert_eq!(cfg.custom_bands[3], 2.0);
 
     cfg.adjust_band(0, 99.0);
@@ -1051,11 +1177,171 @@ fn test_eq_config_custom_copy_on_edit_and_sanitize() {
     let dirty = EqConfig {
         preset: EqPreset::Custom,
         custom_bands: [f32::NAN, f32::INFINITY, -25.0, 25.0, 0.01, -0.01, 3.0],
+        loudness: false,
     }
     .sanitized();
     assert_eq!(
         dirty.custom_bands,
         [0.0, 0.0, EQ_MIN_DB, EQ_MAX_DB, 0.0, 0.0, 3.0]
+    );
+}
+
+#[test]
+fn test_eq_loudness_contour_and_volume_scaling() {
+    let sr = 48_000;
+    let mut eq = GraphicEq::new(sr);
+    assert!(eq.is_bypass());
+    assert!(!eq.is_loudness());
+
+    // Flat + Loudness ON at 100% volume: strong bass & treble contour relative to 1 kHz mids
+    eq.set_loudness_volume(1.0);
+    eq.set_loudness(true);
+    assert!(!eq.is_bypass());
+    assert!(eq.is_loudness());
+
+    let low_in = generate_stereo_sine(63.0, sr, 4096, 0.25);
+    let low_base = rms_left(&low_in, 1024);
+    let mut low_loud_100 = low_in.clone();
+    eq.process_stereo(&mut low_loud_100);
+    let low_rms_100 = rms_left(&low_loud_100, 1024);
+
+    let hi_in = generate_stereo_sine(12_000.0, sr, 4096, 0.25);
+    eq.reset_state();
+    let mut hi_loud = hi_in;
+    eq.process_stereo(&mut hi_loud);
+    let hi_rms = rms_left(&hi_loud, 1024);
+
+    let mid_in = generate_stereo_sine(1000.0, sr, 4096, 0.25);
+    eq.reset_state();
+    let mut mid_loud_100 = mid_in.clone();
+    eq.process_stereo(&mut mid_loud_100);
+    let mid_rms_100 = rms_left(&mid_loud_100, 1024);
+
+    let ratio_100 = low_rms_100 / mid_rms_100;
+    assert!(
+        ratio_100 > 1.6,
+        "expected loudness 63 Hz / 1 kHz ratio ({ratio_100}) > 1.6"
+    );
+    assert!(
+        hi_rms > mid_rms_100 * 1.3,
+        "expected loudness 12 kHz RMS ({hi_rms}) > 1.3 * 1 kHz RMS ({mid_rms_100})"
+    );
+
+    // Lowering volume increases loudness contour strength AND uses volume headroom
+    eq.set_loudness_volume(0.3);
+    eq.reset_state();
+    let mut low_loud_30 = low_in.clone();
+    eq.process_stereo(&mut low_loud_30);
+    let low_rms_30 = rms_left(&low_loud_30, 1024);
+
+    eq.reset_state();
+    let mut mid_loud_30 = mid_in;
+    eq.process_stereo(&mut mid_loud_30);
+    let mid_rms_30 = rms_left(&mid_loud_30, 1024);
+
+    let ratio_30 = low_rms_30 / mid_rms_30;
+    assert!(
+        ratio_30 > ratio_100,
+        "expected quieter volume 63 Hz / 1 kHz ratio ({ratio_30}) > full volume ({ratio_100})"
+    );
+    assert!(
+        low_rms_30 > low_base * 2.0,
+        "expected quieter volume 63 Hz RMS ({low_rms_30}) > 2.0 * base ({low_base})"
+    );
+
+    // Turning Loudness back OFF with flat bands restores bit-exact bypass
+    eq.set_loudness(false);
+    assert!(eq.is_bypass());
+    let mut bypass_out = low_in.clone();
+    eq.process_stereo(&mut bypass_out);
+    assert_eq!(bypass_out, low_in);
+}
+
+#[test]
+fn test_loudness_and_bass_boost_no_clipping_distortion() {
+    let sr = 48_000;
+    let frames = 7200; // 9 full cycles of 60 Hz (800 samples/cycle)
+    let skip = 2400; // 3 cycles settling -> 6 exact full cycles measured
+
+    // PeakLimiter must be bit-exact passthrough at or below 0.94
+    let mut passthrough_lim = PeakLimiter::new(sr);
+    assert_eq!(passthrough_lim.process_frame(0.94, -0.94), (0.94, -0.94));
+    assert_eq!(passthrough_lim.process_frame(0.5, -0.25), (0.5, -0.25));
+
+    let measure_60hz_snr = |buf: &[f32]| -> f64 {
+        let w = 2.0 * std::f64::consts::PI * 60.0 / sr as f64;
+        let n = (frames - skip) as f64;
+        let mut c_sum = 0.0_f64;
+        let mut s_sum = 0.0_f64;
+        for k in skip..frames {
+            let x = buf[k * 2] as f64;
+            let phase = w * k as f64;
+            c_sum += x * phase.cos();
+            s_sum += x * phase.sin();
+        }
+        let a_cos = 2.0 * c_sum / n;
+        let a_sin = 2.0 * s_sum / n;
+
+        let mut sig_pow = 0.0_f64;
+        let mut err_pow = 0.0_f64;
+        for k in skip..frames {
+            let x = buf[k * 2] as f64;
+            let phase = w * k as f64;
+            let ref_s = a_cos * phase.cos() + a_sin * phase.sin();
+            sig_pow += ref_s * ref_s;
+            let diff = x - ref_s;
+            err_pow += diff * diff;
+        }
+        10.0 * (sig_pow / err_pow.max(1e-18)).log10()
+    };
+
+    // 1. Hot broadcast-level 60 Hz bass signal through BassBoost + Loudness + PeakLimiter + soft_limit
+    let mut eq = GraphicEq::new(sr);
+    eq.set_bands(EqPreset::BassBoost.preset_bands().unwrap());
+    eq.set_loudness_volume(1.0);
+    eq.set_loudness(true);
+
+    let mut limiter = PeakLimiter::new(sr);
+    let mut buf = generate_stereo_sine(60.0, sr, frames, 0.90);
+    eq.process_stereo(&mut buf);
+    for f in 0..frames {
+        let idx = f * 2;
+        let (l, r) = limiter.process_frame(buf[idx], buf[idx + 1]);
+        buf[idx] = soft_limit(l);
+        buf[idx + 1] = soft_limit(r);
+    }
+
+    let max_peak = buf[skip * 2..].iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+    assert!(
+        max_peak <= 0.95,
+        "expected clean non-clipping peak <= 0.95, got {max_peak}"
+    );
+    let snr_db = measure_60hz_snr(&buf);
+    assert!(
+        snr_db > 50.0,
+        "EQ+Loudness bass distortion too high: SNR = {snr_db:.2} dB"
+    );
+
+    // 2. Overloaded 1.5-amplitude 60 Hz signal (> +4 dB above 0 dBFS) through PeakLimiter + soft_limit
+    let mut hot_lim = PeakLimiter::new(sr);
+    let mut hot_buf = generate_stereo_sine(60.0, sr, frames, 1.5);
+    for f in 0..frames {
+        let idx = f * 2;
+        let (l, r) = hot_lim.process_frame(hot_buf[idx], hot_buf[idx + 1]);
+        hot_buf[idx] = soft_limit(l);
+        hot_buf[idx + 1] = soft_limit(r);
+    }
+    let hot_peak = hot_buf[skip * 2..]
+        .iter()
+        .fold(0.0_f32, |m, &v| m.max(v.abs()));
+    assert!(
+        hot_peak <= 0.945,
+        "expected limited peak <= 0.945, got {hot_peak}"
+    );
+    let hot_snr_db = measure_60hz_snr(&hot_buf);
+    assert!(
+        hot_snr_db > 50.0,
+        "PeakLimiter low-frequency ripple distortion too high: SNR = {hot_snr_db:.2} dB"
     );
 }
 
