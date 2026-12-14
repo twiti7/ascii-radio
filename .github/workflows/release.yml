@@ -121,10 +121,10 @@ jobs:
         id: pkg
         shell: bash
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            VERSION="dev-${GITHUB_SHA::7}"
-          fi
+          case "$GITHUB_REF" in
+            refs/tags/v*) VERSION="${GITHUB_REF_NAME#v}" ;;
+            *) VERSION="dev-${GITHUB_SHA::7}" ;;
+          esac
           STAGE="ascii-radio-${VERSION}-${{ matrix.target }}"
           mkdir -p "dist/${STAGE}"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${STAGE}/"
