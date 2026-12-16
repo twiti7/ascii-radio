@@ -981,7 +981,7 @@ fn test_eq_boost_and_cut_frequency_response() {
         low_boost_rms > low_ref_1k_rms * 2.5,
         "expected boosted 40 Hz RMS ({low_boost_rms}) > 2.5 * 1kHz ref ({low_ref_1k_rms})"
     );
-    assert!(low_boosted.iter().all(|s| s.abs() < 0.95));
+    assert!((3.5..4.1).contains(&(low_boost_rms / low_base_rms)));
 
     let mut low_cut_eq = GraphicEq::new(sr);
     low_cut_eq.set_bands([-12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
@@ -1039,7 +1039,7 @@ fn test_eq_boost_and_cut_frequency_response() {
         hz63_boost_rms > low_ref_1k_rms * 2.5,
         "expected boosted 63 Hz RMS ({hz63_boost_rms}) > 2.5 * 1kHz ref ({low_ref_1k_rms})"
     );
-    assert!(hz63_boosted.iter().all(|s| s.abs() < 0.95));
+    assert!((2.8..3.5).contains(&(hz63_boost_rms / hz63_base_rms)));
 
     let mut hz63_cut_eq = GraphicEq::new(sr);
     hz63_cut_eq.set_bands([-12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
@@ -1193,7 +1193,7 @@ fn test_eq_loudness_contour_and_volume_scaling() {
     assert!(eq.is_bypass());
     assert!(!eq.is_loudness());
 
-    // Flat + Loudness ON at 100% volume: strong bass & treble contour relative to 1 kHz mids
+    // Flat + Loudness ON at 100% volume: bass & treble contour relative to 1 kHz mids
     eq.set_loudness_volume(1.0);
     eq.set_loudness(true);
     assert!(!eq.is_bypass());
@@ -1219,15 +1219,15 @@ fn test_eq_loudness_contour_and_volume_scaling() {
 
     let ratio_100 = low_rms_100 / mid_rms_100;
     assert!(
-        ratio_100 > 1.6,
-        "expected loudness 63 Hz / 1 kHz ratio ({ratio_100}) > 1.6"
+        (2.69..2.86).contains(&ratio_100),
+        "expected loudness 63 Hz / 1 kHz ratio ({ratio_100}) near 2.77"
     );
     assert!(
-        hi_rms > mid_rms_100 * 1.3,
-        "expected loudness 12 kHz RMS ({hi_rms}) > 1.3 * 1 kHz RMS ({mid_rms_100})"
+        (1.80..1.92).contains(&(hi_rms / mid_rms_100)),
+        "expected loudness 12 kHz RMS ({hi_rms}) near 1.86 * 1 kHz RMS ({mid_rms_100})"
     );
 
-    // Lowering volume increases loudness contour strength AND uses volume headroom
+    // Lowering volume increases loudness contour strength
     eq.set_loudness_volume(0.3);
     eq.reset_state();
     let mut low_loud_30 = low_in.clone();
@@ -1437,4 +1437,116 @@ fn test_analyzer_cached_bin_map_resize_and_sample_rate_change() {
     analyzer.process_stereo_slice(&sine48, true, 24, 0.033);
     assert!(analyzer.bars[..24].iter().all(|v| v.is_finite()));
     assert!(analyzer.bars[..24].iter().any(|&v| v > 0.1));
+}
+
+#[test]
+fn eq_volume_remains_progressive_with_maximum_mid_boost() {
+    let mut eq = GraphicEq::new(48000);
+    eq.set_bands([0., 0., 0., 12., 0., 0., 0.]);
+    let mut last = 0.;
+    for step in 1..=30 {
+        let volume = step as f32 / 20.;
+        eq.set_loudness_volume(volume);
+        eq.reset_state();
+        let mut tone = generate_stereo_sine(1000., 48000, 4800, 0.25);
+        eq.process_stereo(&mut tone);
+        let level = rms_left(&tone, 2400) * perceptual_gain(volume);
+        assert!(level > last, "volume {volume}: {level} <= {last}");
+        last = level;
+    }
+}
+
+#[test]
+fn eq_max_boost_multitone_and_loudness_across_rates() {
+    for rate in [44100, 48000, 96000, 192000] {
+        let period = rate as usize / 100;
+        let mut eq = GraphicEq::new(rate);
+        eq.set_loudness(true);
+        eq.set_bands([12.; 7]);
+        let mut signal = vec![0.; period * 32];
+        for freq in [100., 400., 1000., 2500., 6300., 16000.] {
+            let wave = generate_stereo_sine(freq, rate, period * 16, 1. / 6.);
+            for (dst, sample) in signal.iter_mut().zip(wave) {
+                *dst += sample;
+            }
+        }
+        let mut half: Vec<_> = signal.iter().map(|x| x * 0.5).collect();
+        eq.process_stereo(&mut signal);
+        eq.reset_state();
+        eq.process_stereo(&mut half);
+        assert!(signal
+            .iter()
+            .zip(half)
+            .all(|(a, b)| (a - 2. * b).abs() < 1e-6));
+        assert!(signal.iter().any(|v| v.abs() > 1.));
+        let mut limiter = PeakLimiter::new(rate);
+        for &[l, r] in signal.as_chunks::<2>().0 {
+            let (l, r) = limiter.process_frame(l, r);
+            assert!(l.abs() <= 0.94001 && r.abs() <= 0.94001);
+        }
+        // A linear time-invariant chain must preserve the common 10 ms period.
+        let tail = &signal[period * 20..];
+        let error = tail
+            .iter()
+            .zip(&tail[period * 2..])
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f32>();
+        assert!(error < 1e-5 * tail.iter().map(|x| x * x).sum::<f32>());
+        for freq in [63., 1000., 12000.] {
+            let mut tone = generate_stereo_sine(freq, rate, period * 16, 0.5);
+            let base = rms_left(&tone, period * 8);
+            eq.reset_state();
+            eq.process_stereo(&mut tone);
+            let ratio = rms_left(&tone, period * 8) / base;
+            // At 63 Hz the low shelf, neighboring boosted bands and Loudness stack.
+            let expected = if freq == 63. { 13.0..14.5 } else { 3.5..12. };
+            assert!(expected.contains(&ratio), "{rate} Hz, {freq} Hz: {ratio}");
+        }
+    }
+}
+
+#[test]
+fn loudness_curve_stays_active_at_max_volume() {
+    use ascii_radio::audio::eq::loudness_gains_db;
+    for (v, b, t) in [
+        (0., 12., 7.),
+        (0.2, 12., 7.),
+        (0.4, 11., 6.5),
+        (0.6, 10., 6.),
+        (0.8, 9.5, 5.75),
+        (1., 9., 5.5),
+        (1.5, 7., 4.5),
+    ] {
+        assert_eq!(loudness_gains_db(v), (b, t));
+    }
+    let mut eq = GraphicEq::new(48000);
+    eq.set_loudness(true);
+    eq.set_loudness_volume(1.5);
+    assert!(!eq.is_bypass());
+    eq.set_loudness(false);
+    assert!(eq.is_bypass());
+}
+
+#[test]
+fn loudness_on_off_response_at_default_volume() {
+    for rate in [44100, 48000, 96000] {
+        let mut eq = GraphicEq::new(rate);
+        for (freq, expected) in [
+            (63., 8.7..9.1),
+            (125., 7.3..7.9),
+            (1000., -0.05..0.05),
+            (6000., 4.2..4.9),
+            (12000., 5.3..5.6),
+        ] {
+            let mut tone = generate_stereo_sine(freq, rate, rate as usize, 0.1);
+            eq.set_loudness(false);
+            eq.process_stereo(&mut tone);
+            let off = rms_left(&tone, rate as usize / 5);
+            eq.set_loudness(true);
+            eq.process_stereo(&mut tone);
+            let db = 20. * (rms_left(&tone, rate as usize / 5) / off).log10();
+            eprintln!("{rate} Hz, {freq} Hz: {db:.2} dB");
+            assert!(expected.contains(&db));
+        }
+    }
 }
