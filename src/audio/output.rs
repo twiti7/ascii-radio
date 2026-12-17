@@ -1,3 +1,4 @@
+pub use crate::audio::eq::perceptual_gain;
 use crate::audio::eq::{sanitize_bands, GraphicEq, EQ_BAND_COUNT};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, SampleRate, Stream, StreamConfig, SupportedStreamConfig};
@@ -190,6 +191,7 @@ pub struct AudioSink {
     audio_generation: Arc<AtomicU64>,
     eq_bands_bits: Arc<[AtomicU32; EQ_BAND_COUNT]>,
     eq_loudness: Arc<AtomicBool>,
+    prepared_eq: Arc<Mutex<GraphicEq>>,
     eq_generation: Arc<AtomicU64>,
 }
 
@@ -270,7 +272,11 @@ impl AudioSink {
 
     pub fn set_volume(&self, vol: f32) {
         let clamped = vol.clamp(0.0, 1.5);
-        self.volume_bits.store(clamped.to_bits(), Ordering::Relaxed);
+        if self.volume_bits.swap(clamped.to_bits(), Ordering::Relaxed) != clamped.to_bits() {
+            let mut next = self.prepared_eq.lock().unwrap().clone();
+            next.set_loudness_volume(clamped);
+            self.publish_eq(next);
+        }
     }
 
     pub fn is_muted(&self) -> bool {
@@ -294,7 +300,7 @@ impl AudioSink {
         for (slot, val) in self.eq_bands_bits.iter().zip(clean.iter()) {
             slot.store(val.to_bits(), Ordering::Relaxed);
         }
-        self.eq_generation.fetch_add(1, Ordering::Release);
+        self.prepare_eq();
     }
 
     pub fn set_eq(&self, bands: [f32; EQ_BAND_COUNT], loudness: bool) {
@@ -303,6 +309,22 @@ impl AudioSink {
             slot.store(val.to_bits(), Ordering::Relaxed);
         }
         self.eq_loudness.store(loudness, Ordering::Relaxed);
+        self.prepare_eq();
+    }
+
+    fn prepare_eq(&self) {
+        let next = GraphicEq::prepared(
+            self.sample_rate(),
+            self.eq_bands(),
+            self.is_eq_loudness(),
+            self.volume(),
+        );
+        self.publish_eq(next);
+    }
+
+    fn publish_eq(&self, next: GraphicEq) {
+        let mut prepared = self.prepared_eq.lock().unwrap();
+        *prepared = next;
         self.eq_generation.fetch_add(1, Ordering::Release);
     }
 
@@ -407,6 +429,7 @@ impl AudioOutput {
                 audio_generation: Arc::new(AtomicU64::new(0)),
                 eq_bands_bits: Arc::new(std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits()))),
                 eq_loudness: Arc::new(AtomicBool::new(false)),
+                prepared_eq: Arc::new(Mutex::new(GraphicEq::new(sample_rate))),
                 eq_generation: Arc::new(AtomicU64::new(1)),
             }),
             stream: None,
@@ -473,12 +496,11 @@ impl AudioOutput {
 
         let ring_cb = Arc::clone(&sink.ring);
         let vis_cb = Arc::clone(&sink.vis_ring);
-        let vol_cb = Arc::clone(&sink.volume_bits);
         let muted_cb = Arc::clone(&sink.muted);
         let paused_cb = Arc::clone(&sink.paused);
         let ticks_cb = Arc::clone(&sink.callback_ticks);
-        let eq_bands_cb = Arc::clone(&sink.eq_bands_bits);
-        let eq_loudness_cb = Arc::clone(&sink.eq_loudness);
+        sink.prepare_eq();
+        let eq_cb = Arc::clone(&sink.prepared_eq);
         let eq_gen_cb = Arc::clone(&sink.eq_generation);
 
         let err_flag = Arc::clone(&sink.stream_error);
@@ -499,12 +521,10 @@ impl AudioOutput {
                         channels as usize,
                         &ring_cb,
                         &vis_cb,
-                        &vol_cb,
                         &muted_cb,
                         &paused_cb,
                         &ticks_cb,
-                        &eq_bands_cb,
-                        &eq_loudness_cb,
+                        &eq_cb,
                         &eq_gen_cb,
                         &mut cb_state,
                         |s, _| s,
@@ -521,12 +541,10 @@ impl AudioOutput {
                         channels as usize,
                         &ring_cb,
                         &vis_cb,
-                        &vol_cb,
                         &muted_cb,
                         &paused_cb,
                         &ticks_cb,
-                        &eq_bands_cb,
-                        &eq_loudness_cb,
+                        &eq_cb,
                         &eq_gen_cb,
                         &mut cb_state,
                         |s, _| s as f64,
@@ -543,12 +561,10 @@ impl AudioOutput {
                         channels as usize,
                         &ring_cb,
                         &vis_cb,
-                        &vol_cb,
                         &muted_cb,
                         &paused_cb,
                         &ticks_cb,
-                        &eq_bands_cb,
-                        &eq_loudness_cb,
+                        &eq_cb,
                         &eq_gen_cb,
                         &mut cb_state,
                         |s, _| (s.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32,
@@ -565,12 +581,10 @@ impl AudioOutput {
                         channels as usize,
                         &ring_cb,
                         &vis_cb,
-                        &vol_cb,
                         &muted_cb,
                         &paused_cb,
                         &ticks_cb,
-                        &eq_bands_cb,
-                        &eq_loudness_cb,
+                        &eq_cb,
                         &eq_gen_cb,
                         &mut cb_state,
                         |s, rng| {
@@ -592,12 +606,10 @@ impl AudioOutput {
                         channels as usize,
                         &ring_cb,
                         &vis_cb,
-                        &vol_cb,
                         &muted_cb,
                         &paused_cb,
                         &ticks_cb,
-                        &eq_bands_cb,
-                        &eq_loudness_cb,
+                        &eq_cb,
                         &eq_gen_cb,
                         &mut cb_state,
                         |s, _| ((s.clamp(-1.0, 1.0) as f64 * 0.5 + 0.5) * u32::MAX as f64) as u32,
@@ -614,12 +626,10 @@ impl AudioOutput {
                         channels as usize,
                         &ring_cb,
                         &vis_cb,
-                        &vol_cb,
                         &muted_cb,
                         &paused_cb,
                         &ticks_cb,
-                        &eq_bands_cb,
-                        &eq_loudness_cb,
+                        &eq_cb,
                         &eq_gen_cb,
                         &mut cb_state,
                         |s, rng| {
@@ -838,22 +848,6 @@ fn sample_format_label(fmt: SampleFormat) -> &'static str {
     }
 }
 
-/// Perceptual logarithmic/quadratic volume curve:
-/// - `0.0` -> `0.0` (silence)
-/// - `0.0..=1.0` -> `vol^2` (natural dB scaling; `1.0` = exact `1.0` unity gain)
-/// - `1.0..=1.5` -> linear boost up to `+3.5 dB` guarded by `soft_limit`
-#[inline]
-pub fn perceptual_gain(vol: f32) -> f32 {
-    let v = vol.clamp(0.0, 1.5);
-    if v <= 0.0 {
-        0.0
-    } else if v <= 1.0 {
-        v * v
-    } else {
-        v
-    }
-}
-
 /// Bit-exact passthrough inside `[-0.96, 0.96]`, smoothly soft-knee limited inside `(-1.0, 1.0)`
 /// so boosted volume (`>100%`) never hard-clips.
 #[inline]
@@ -939,28 +933,103 @@ impl Xorshift32 {
 }
 
 struct CallbackState {
-    current_gain: f32,
-    gain_coeff: f32,
+    mute_gain: f32,
+    mute_coeff: f32,
     last_l: f32,
     last_r: f32,
     rng: Xorshift32,
     eq: GraphicEq,
+    incoming: Option<GraphicEq>,
+    gain: f64,
+    next_gain: f64,
+    fade_frame: u32,
     eq_generation: u64,
     limiter: PeakLimiter,
 }
 
 impl CallbackState {
+    fn process_eq(
+        &mut self,
+        samples: &mut [f32],
+        prepared: &Mutex<GraphicEq>,
+        generation: &AtomicU64,
+    ) {
+        // Finish each ramp before picking up the latest settings. A busy
+        // publisher simply defers the update to the next buffer.
+        if self.fade_frame == 0 && generation.load(Ordering::Acquire) != self.eq_generation {
+            if let Ok(next) = prepared.try_lock() {
+                self.next_gain = next.playback_gain();
+                if self.eq_generation == 0 {
+                    self.eq = next.clone();
+                    self.gain = self.next_gain;
+                } else if !self.eq.same_filters(&next) {
+                    self.incoming = Some(next.clone());
+                }
+                self.eq_generation = generation.load(Ordering::Relaxed);
+            }
+        }
+        // Never start playback with the default unity gain if the initial
+        // snapshot (which may specify silence) is still being published.
+        if self.eq_generation == 0 {
+            samples.fill(0.);
+            return;
+        }
+        let duration = self.eq.sample_rate() / 50;
+        let mut frames = samples.as_chunks_mut::<2>().0;
+        if self.incoming.is_some() || self.gain != self.next_gain {
+            let count = frames.len().min((duration - self.fade_frame) as usize);
+            let (ramp, tail) = frames.split_at_mut(count);
+            for pair in ramp {
+                self.fade_frame += 1;
+                let t = f64::from(self.fade_frame) / f64::from(duration);
+                let mix = t * t * (3. - 2. * t);
+                let (l, r) = self.eq.frame(pair[0], pair[1]);
+                // Crossfade complete paths. For level-only changes both
+                // endpoints share a single, continuously running filter.
+                let (nl, nr) = if let Some(next) = self.incoming.as_mut() {
+                    next.frame(pair[0], pair[1])
+                } else {
+                    (l, r)
+                };
+                let old = self.gain * (1. - mix);
+                let new = self.next_gain * mix;
+                pair[0] = (l * old + nl * new) as f32;
+                pair[1] = (r * old + nr * new) as f32;
+            }
+            if self.fade_frame == duration {
+                if let Some(next) = self.incoming.take() {
+                    self.eq = next;
+                }
+                self.gain = self.next_gain;
+                self.fade_frame = 0;
+            }
+            frames = tail;
+        }
+        if self.eq.is_bypass() && self.gain == 1. {
+            return;
+        }
+        for pair in frames {
+            let (l, r) = self.eq.frame(pair[0], pair[1]);
+            pair[0] = (l * self.gain) as f32;
+            pair[1] = (r * self.gain) as f32;
+        }
+    }
+
     fn new(sample_rate: u32) -> Self {
         // ~12 ms exponential smoothing time constant
         let tau_samples = (sample_rate.max(8000) as f32 * 0.012).max(1.0);
-        let gain_coeff = 1.0 - (-1.0 / tau_samples).exp();
+        let mute_coeff = 1.0 - (-1.0 / tau_samples).exp();
         Self {
-            current_gain: 1.0,
-            gain_coeff,
+            mute_gain: 1.0,
+            mute_coeff,
             last_l: 0.0,
             last_r: 0.0,
             rng: Xorshift32(0x1357_9BDF),
             eq: GraphicEq::new(sample_rate),
+            incoming: None,
+            gain: 1.,
+            next_gain: 1.,
+            fade_frame: 0,
             eq_generation: 0,
             limiter: PeakLimiter::new(sample_rate),
         }
@@ -973,12 +1042,10 @@ fn fill_audio_callback<T: Copy>(
     device_channels: usize,
     ring_mutex: &Mutex<AudioRing>,
     vis_mutex: &Mutex<VisRing>,
-    volume_bits: &AtomicU32,
     muted: &AtomicBool,
     paused: &AtomicBool,
     callback_ticks: &AtomicU64,
-    eq_bands_bits: &[AtomicU32; EQ_BAND_COUNT],
-    eq_loudness: &AtomicBool,
+    prepared_eq: &Mutex<GraphicEq>,
     eq_generation: &AtomicU64,
     state: &mut CallbackState,
     convert: fn(f32, &mut Xorshift32) -> T,
@@ -1036,29 +1103,17 @@ fn fill_audio_callback<T: Copy>(
         }
     }
 
-    let raw_vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
-    let gen = eq_generation.load(Ordering::Acquire);
-    if gen != state.eq_generation {
-        let mut bands = [0.0_f32; EQ_BAND_COUNT];
-        for (dst, slot) in bands.iter_mut().zip(eq_bands_bits.iter()) {
-            *dst = f32::from_bits(slot.load(Ordering::Relaxed));
-        }
-        state.eq.set_bands(bands);
-        state.eq.set_loudness(eq_loudness.load(Ordering::Relaxed));
-        state.eq_generation = gen;
-    }
-    state.eq.set_loudness_volume(raw_vol);
-    state.eq.process_stereo(stereo_buf);
+    state.process_eq(stereo_buf, prepared_eq, eq_generation);
 
     let target_gain = if is_paused || muted.load(Ordering::Relaxed) {
         0.0
     } else {
-        perceptual_gain(raw_vol)
+        1.0_f32
     };
 
     // Apply click-free smoothed gain, peak limiting, & transparent soft limiting
-    if (state.current_gain - target_gain).abs() < 1e-5 && (target_gain - 1.0).abs() < 1e-5 {
-        state.current_gain = 1.0;
+    if (state.mute_gain - target_gain).abs() < 1e-5 && (target_gain - 1.0).abs() < 1e-5 {
+        state.mute_gain = 1.0;
         for f in 0..frames {
             let idx = f * 2;
             let (l, r) = state
@@ -1069,17 +1124,17 @@ fn fill_audio_callback<T: Copy>(
         }
     } else {
         for f in 0..frames {
-            state.current_gain += (target_gain - state.current_gain) * state.gain_coeff;
+            state.mute_gain += (target_gain - state.mute_gain) * state.mute_coeff;
             let idx = f * 2;
             let (l, r) = state.limiter.process_frame(
-                stereo_buf[idx] * state.current_gain,
-                stereo_buf[idx + 1] * state.current_gain,
+                stereo_buf[idx] * state.mute_gain,
+                stereo_buf[idx + 1] * state.mute_gain,
             );
             stereo_buf[idx] = soft_limit(l);
             stereo_buf[idx + 1] = soft_limit(r);
         }
-        if (state.current_gain - target_gain).abs() < 1e-5 {
-            state.current_gain = target_gain;
+        if (state.mute_gain - target_gain).abs() < 1e-5 {
+            state.mute_gain = target_gain;
         }
     }
 
@@ -1115,5 +1170,291 @@ fn fill_audio_callback<T: Copy>(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eq_changes_crossfade_and_coalesce_without_blocking() {
+        let mut state = CallbackState::new(48000);
+        let prepared = Mutex::new(GraphicEq::new(48000));
+        let generation = AtomicU64::new(1);
+        let mut last = 0.25_f32;
+        let mut render = |state: &mut CallbackState, frames: usize| {
+            let mut input = vec![0.25; frames * 2];
+            state.process_eq(&mut input, &prepared, &generation);
+            for pair in input.as_chunks::<2>().0 {
+                assert_eq!(pair[0], pair[1]);
+                assert!((pair[0] - last).abs() < 0.003);
+                last = pair[0];
+            }
+        };
+        render(&mut state, 128);
+        for i in 0..10 {
+            let mut guard = prepared.lock().unwrap();
+            *guard = GraphicEq::prepared(
+                48000,
+                if i % 2 == 0 { [12.; 7] } else { [0.; 7] },
+                i % 2 == 0,
+                0.5,
+            );
+            generation.fetch_add(1, Ordering::Release);
+            render(&mut state, 64);
+            drop(guard);
+            render(&mut state, 257);
+        }
+        render(&mut state, 960);
+        render(&mut state, 1024);
+        assert!(state.incoming.is_none() && state.eq.is_bypass());
+        assert_eq!(state.eq_generation, 11);
+        assert_eq!(last, 0.25 * perceptual_gain(0.5));
+    }
+
+    #[test]
+    fn volume_steps_keep_filter_history_and_full_eq_gain() {
+        let sink = AudioOutput::headless_fallback().sink();
+        let rate = sink.sample_rate();
+        let mut state = CallbackState::new(rate);
+        let bands = [0., 0., 0., 12., 0., 0., 0.];
+        sink.set_eq(bands, false);
+        let mut reference = GraphicEq::prepared(rate, bands, false, 1.);
+        let mut phase = 0.;
+        let mut previous = 0.;
+        let mut peak = 0_f32;
+        for volume in [0.2, 1., 0.2, 1., 0.] {
+            sink.set_volume(volume);
+            let target = f64::from(perceptual_gain(volume));
+            let duration = rate as usize / 50;
+            let mut input = vec![0.; duration * 4];
+            for pair in input.as_chunks_mut::<2>().0 {
+                pair.fill(f64::sin(phase) as f32);
+                phase += std::f64::consts::TAU * 1000. / rate as f64;
+            }
+            let mut actual = input.clone();
+            for chunk in actual.chunks_mut(254) {
+                state.process_eq(chunk, &sink.prepared_eq, &sink.eq_generation);
+                assert!(state.incoming.is_none());
+            }
+            for (i, pair) in input.as_chunks::<2>().0.iter().enumerate() {
+                let (filtered, _) = reference.frame(pair[0], pair[1]);
+                let t = ((i + 1) as f64 / duration as f64).min(1.);
+                let gain = if previous == 0. {
+                    target
+                } else {
+                    previous + (target - previous) * t * t * (3. - 2. * t)
+                };
+                assert!((actual[2 * i] as f64 - filtered * gain).abs() < 1e-6);
+                peak = peak.max(actual[2 * i].abs());
+            }
+            previous = target;
+        }
+        eprintln!("Pre-limiter peak {peak:.6}");
+        assert!((3.97..3.99).contains(&peak));
+    }
+
+    #[test]
+    fn eq_and_volume_are_adopted_together() {
+        let mut state = CallbackState::new(48000);
+        let prepared = Mutex::new(GraphicEq::prepared(48000, [0.; 7], false, 0.2));
+        let generation = AtomicU64::new(1);
+        let mut block = [1.; 128];
+        state.process_eq(&mut block, &prepared, &generation);
+        let mut guard = prepared.lock().unwrap();
+        *guard = GraphicEq::prepared(48000, [12.; 7], true, 1.);
+        generation.fetch_add(1, Ordering::Release);
+        block.fill(1.);
+        state.process_eq(&mut block, &prepared, &generation);
+        assert!(block.iter().all(|&x| x == perceptual_gain(0.2)));
+        drop(guard);
+        block.fill(1.);
+        state.process_eq(&mut block, &prepared, &generation);
+        assert!(state.incoming.is_some());
+        *prepared.lock().unwrap() = GraphicEq::prepared(48000, [0.; 7], false, 0.);
+        generation.fetch_add(1, Ordering::Release);
+        state.process_eq(&mut [1.; 1792], &prepared, &generation);
+        assert_eq!(state.eq_generation, 2);
+        let mut tail = [1.; 2048];
+        state.process_eq(&mut tail, &prepared, &generation);
+        assert_eq!(state.eq_generation, 3);
+        assert!(tail[1920..].iter().all(|&x| x == 0.));
+    }
+
+    fn render(sink: &AudioSink, state: &mut CallbackState, out: &mut [f32]) {
+        fill_audio_callback(
+            out,
+            2,
+            &sink.ring,
+            &sink.vis_ring,
+            &sink.muted,
+            &sink.paused,
+            &sink.callback_ticks,
+            &sink.prepared_eq,
+            &sink.eq_generation,
+            state,
+            |x, _| x,
+        );
+    }
+
+    #[test]
+    fn bass_boost_preserves_midrange_until_actual_peaks_trigger_limiting() {
+        let sink = AudioOutput::headless_fallback().sink();
+        let rate = sink.sample_rate() as usize;
+        let mut state = CallbackState::new(rate as u32);
+        let mut block = vec![0.; rate * 2];
+        for (boost, loudness, amplitude) in [
+            (0., false, 0.1),
+            (0., true, 0.1),
+            (12., false, 0.1),
+            (12., true, 0.1),
+            (12., true, 0.8),
+        ] {
+            sink.set_eq([boost, 0., 0., 0., 0., 0., 0.], loudness);
+            for (i, pair) in block.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let phase = std::f64::consts::TAU * i as f64 / rate as f64;
+                pair[0] = amplitude * (63. * phase).sin() as f32;
+                pair[1] = 0.1 * (1000. * phase).sin() as f32;
+            }
+            assert_eq!(sink.ring.lock().unwrap().push_slice(&block), block.len());
+            for chunk in block.chunks_mut(512) {
+                render(&sink, &mut state, chunk);
+            }
+            if amplitude > 0.1 {
+                assert!(state.limiter.gain < 1.);
+                assert!(block.iter().all(|v| v.abs() <= 0.94001));
+                continue;
+            }
+            assert_eq!(state.limiter.gain, 1.);
+            let db = |channel: usize| {
+                let power = block[rate + channel..]
+                    .iter()
+                    .step_by(2)
+                    .map(|&x| f64::from(x).powi(2))
+                    .sum::<f64>();
+                10. * (power * 4. / rate as f64 / 0.01).log10()
+            };
+            eprintln!(
+                "Bass {boost}, Loudness {loudness}: 63 Hz {:.3} dB, 1 kHz {:.3} dB",
+                db(0),
+                db(1)
+            );
+            assert!(db(1).abs() < 0.05);
+            if boost > 0. {
+                assert!(db(0) > 9.);
+            } else if loudness {
+                assert!((8.7..9.1).contains(&db(0)));
+            } else {
+                assert!(db(0).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn loudness_on_hot_mix_after_limiting() {
+        let sink = AudioOutput::headless_fallback().sink();
+        let rate = sink.sample_rate() as usize;
+        let mut state = CallbackState::new(rate as u32);
+        let mut baseline = [0.; 3];
+        let frequencies = [125., 1000., 6000.];
+        for enabled in [false, true] {
+            sink.set_eq([0.; 7], enabled);
+            let mut block = vec![0.; rate * 2];
+            for (i, pair) in block.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let phase = std::f64::consts::TAU * i as f64 / rate as f64;
+                let sample = 0.45 * (125. * phase).cos()
+                    + 0.35 * (1000. * phase).cos()
+                    + 0.13 * (6000. * phase).cos();
+                pair.fill(sample as f32);
+            }
+            assert_eq!(sink.ring.lock().unwrap().push_slice(&block), block.len());
+            for chunk in block.chunks_mut(512) {
+                render(&sink, &mut state, chunk);
+            }
+            assert!(block.iter().all(|v| v.abs() <= 0.94001));
+            let levels = frequencies.map(|freq| {
+                let mut c = 0.;
+                let mut s = 0.;
+                for (i, pair) in block[rate * 4 / 5..].as_chunks::<2>().0.iter().enumerate() {
+                    let phase = std::f64::consts::TAU * freq * i as f64 / rate as f64;
+                    c += f64::from(pair[0]) * phase.cos();
+                    s += f64::from(pair[0]) * phase.sin();
+                }
+                20. * c.hypot(s).log10()
+            });
+            if enabled {
+                let [bass, mid, high] = std::array::from_fn(|i| levels[i] - baseline[i]);
+                eprintln!("After limiter: 125 Hz {bass:.2}, 1 kHz {mid:.2}, 6 kHz {high:.2} dB");
+                assert!(state.limiter.gain < 1.);
+                assert!(bass - mid > 7. && high - mid > 4.);
+            } else {
+                baseline = levels;
+            }
+        }
+    }
+
+    #[test]
+    fn callback_two_tone_intermodulation() {
+        for (amplitude_in, limited) in [(0.03, false), (0.45, true)] {
+            let sink = AudioOutput::headless_fallback().sink();
+            let rate = sink.sample_rate() as usize;
+            let mut state = CallbackState::new(rate as u32);
+            sink.set_eq([12.; 7], true);
+            let mut signal = vec![0.; rate];
+            for (i, pair) in signal.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let w = std::f64::consts::TAU * i as f64 / rate as f64;
+                pair.fill((amplitude_in * ((1000. * w).sin() + (1300. * w).sin())) as f32);
+            }
+            assert_eq!(sink.ring.lock().unwrap().push_slice(&signal), signal.len());
+            for block in signal.chunks_mut(512) {
+                render(&sink, &mut state, block);
+            }
+            assert_eq!(state.limiter.gain < 1., limited);
+            assert!(signal.iter().all(|v| v.abs() <= 0.94001));
+            let tail = &signal[rate / 5..];
+            let amplitude = |freq: f64| {
+                let (mut c, mut s) = (0., 0.);
+                for (i, pair) in tail.as_chunks::<2>().0.iter().enumerate() {
+                    let w = std::f64::consts::TAU * freq * i as f64 / rate as f64;
+                    c += pair[0] as f64 * w.cos();
+                    s += pair[0] as f64 * w.sin();
+                }
+                c.hypot(s) * 4. / tail.len() as f64
+            };
+            let fundamental = amplitude(1000.).min(amplitude(1300.));
+            assert!(fundamental > 0.1);
+            for freq in [300., 700., 1600., 2300.] {
+                let db = 20. * (amplitude(freq) / fundamental).log10();
+                eprintln!("limited={limited}, {freq} Hz {db:.1} dBc");
+                assert!(db < -80.);
+            }
+        }
+    }
+    #[test]
+    fn callback_timing_during_crossfades() {
+        let sink = AudioOutput::headless_fallback().sink();
+        let rate = sink.sample_rate();
+        let mut state = CallbackState::new(rate);
+        let mut block = [0.1; 512];
+        let mut times = Vec::new();
+        sink.ring.lock().unwrap().push_slice(&[0.1; 16384]);
+        for i in 0..512 {
+            if i % 4 == 0 {
+                sink.set_eq([if i % 8 == 0 { 12. } else { -12. }; 7], true);
+            }
+            sink.ring.lock().unwrap().push_slice(&[0.1; 512]);
+            let start = std::time::Instant::now();
+            render(&sink, &mut state, &mut block);
+            times.push(start.elapsed());
+            std::hint::black_box(&block);
+        }
+        times.sort_unstable();
+        // Report timing without making CI depend on scheduler jitter.
+        eprintln!(
+            "256 frames at {rate} Hz, median {:?}, p99 {:?}, max {:?}",
+            times[256], times[506], times[511]
+        );
+        assert_eq!(sink.callback_ticks.load(Ordering::Relaxed), 512);
     }
 }

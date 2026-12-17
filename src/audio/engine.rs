@@ -66,6 +66,7 @@ enum PlayerCommand {
     Stop,
     TogglePause,
     SetVolume(f32),
+    SetEq(EqConfig),
     SetMute(bool),
     Shutdown,
 }
@@ -204,6 +205,7 @@ impl PlayerHandle {
                                 }
                             }
                         }
+                        PlayerCommand::SetEq(eq) => sink.set_eq(eq.active_bands(), eq.loudness),
                         PlayerCommand::SetVolume(v) => {
                             sink.set_volume(v);
                         }
@@ -304,8 +306,13 @@ impl PlayerHandle {
         self.set_muted(next);
     }
 
+    #[cfg(test)]
+    pub(crate) fn sink_loudness(&self) -> bool {
+        self.sink.is_eq_loudness()
+    }
+
     pub fn set_eq(&self, eq: EqConfig) {
-        self.sink.set_eq(eq.active_bands(), eq.loudness);
+        let _ = self.cmd_tx.send(PlayerCommand::SetEq(eq));
     }
 
     pub fn volume(&self) -> f32 {

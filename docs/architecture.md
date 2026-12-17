@@ -50,8 +50,8 @@ flowchart LR
 |---|---|
 | `src/audio/mod.rs` | Audio module exports |
 | `src/audio/engine.rs` | `PlayerHandle`, coordinator thread, **Playback Session** lifecycle, **Live Pause**, `TaggedEvent` session filtering, headless `probe_stream_url` |
-| `src/audio/eq.rs` | `GraphicEq`, `EqConfig`, `EqPreset`: 7-band (`63 Hz`–`16 kHz`) `f64` cascaded stereo biquad EQ + dynamic volume-aware Loudness contour (`110 Hz` / `8.5 kHz`), exact transfer-function peak headroom preamp, and bit-exact bypass |
-| `src/audio/output.rs` | `AudioOutput` (`cpal::Stream`), `AudioSink`, `AudioRing`, `VisRing`, `OutputWatchdog`, non-blocking `fill_audio_callback` (lock-free 7-band EQ & Loudness sync, perceptual gain, stereo-linked `PeakLimiter` with 25 ms hold / 180 ms release, `soft_limit`, TPDF dither) |
+| `src/audio/eq.rs` | `GraphicEq`, `EqConfig`, `EqPreset`: 7-band (`63 Hz`–`16 kHz`) `f64` cascaded stereo biquad EQ + dynamic volume-aware Loudness contour (`200 Hz` / `4.2 kHz`), independent playback volume, and bit-exact bypass |
+| `src/audio/output.rs` | `AudioOutput` (`cpal::Stream`), `AudioSink`, `AudioRing`, `VisRing`, `OutputWatchdog`, non-blocking `fill_audio_callback` (non-blocking 20 ms EQ and Loudness crossfade, perceptual gain, stereo-linked `PeakLimiter` with 25 ms hold / 180 ms release, `soft_limit`, TPDF dither) |
 | `src/audio/playlist.rs` | **Source Resolution** across `.pls`, `.m3u`, `.m3u8`, and `.xspf` (up to 3 nested hops) |
 | `src/audio/icy.rs` | `open_icy_stream` (`ureq` + raw `TcpStream` HTTP/1.0 fallback for legacy Shoutcast v1 `ICY 200 OK`) and `IcyDemuxReader` (`icy-metaint` metadata stripping & `StreamTitle` updates) |
 | `src/audio/hls.rs` | HLS master variant selection (`select_hls_variant`), media playlist parsing, continuous `BytePipe` feeder (stripping leading ID3v2 headers), and fMP4 HLS loop |
@@ -89,13 +89,15 @@ flowchart LR
    - Manages **Playback Session** transitions: switching stations or triggering **Live Pause** sets the previous worker's `AtomicBool` cancel flag, advances `session_id`, clears `AudioRing`, and detaches the old thread so UI control stays instant even on a stalled socket.
    - Polls `OutputWatchdog` every 250 ms to detect `SystemTime` jumps (sleep/hibernation), CPAL stream errors, or stalled `callback_ticks`, emitting `ReopenAudio` or `SystemWakeRecover` (reopen device + start fresh **Playback Session**).
 
+   - Publishes volume and EQ filters in one snapshot. EQ and Loudness boosts can exceed full scale internally. Only actual peaks above 0.94 after volume trigger stereo gain reduction. Loudness declines from +12/+7 dB at 20% to +9/+5.5 dB at 100% and +7/+4.5 dB at 150%. The callback completes each 20 ms crossfade before accepting another snapshot.
+
 3. **Playback Session worker & HLS feeder (`src/audio/engine.rs`, `src/audio/hls.rs`)**:
    - Worker resolves playlists, connects to **ICY Stream** or HLS, decodes packets to `f32`, resamples to device rate, and pushes to `AudioRing`.
    - Continuous ADTS/MP3/MPEG-TS HLS streams spawn a feeder thread writing into a bounded `BytePipe` while the worker reads and decodes from the read half.
 
 4. **Real-time CPAL audio callback (`fill_audio_callback` in `src/audio/output.rs`)**:
    - Runs on the OS audio thread without blocking or heap allocation for typical buffer sizes (uses a stack `[f32; 4096]` scratch buffer up to 2048 stereo frames).
-   - Accesses `AudioRing` and `VisRing` exclusively via `try_lock()`, picks up 7-band EQ and Loudness updates via lock-free `AtomicU32`/`AtomicBool` + generation counter (`GraphicEq`), applies a 64-frame fade-out on underrun/pause, smooths gain changes (~12 ms time constant) with quadratic perceptual volume (`vol^2` for `0.0..=1.0`, linear boost up to `1.5`), tracks peaks with stereo-linked `PeakLimiter` (25 ms hold / 180 ms release) ahead of `soft_limit` above `0.96`, and applies TPDF dither when outputting 16-bit PCM.
+   - Accesses `AudioRing` and `VisRing` exclusively via `try_lock()`, picks up 7-band EQ and Loudness updates via a generation counter and `try_lock()` on a coordinator-prepared `GraphicEq` snapshot, applies a 64-frame fade-out on underrun/pause, smooths mute and pause separately (~12 ms time constant), uses one 20 ms ramp for EQ and perceptual volume (`vol^2` for `0.0..=1.0`, linear boost up to `1.5`), tracks peaks with stereo-linked `PeakLimiter` (25 ms hold / 180 ms release) ahead of `soft_limit` above `0.96`, and applies TPDF dither when outputting 16-bit PCM. The callback preserves filter history during gain-only ramps and mixes two independently scaled paths when coefficients change.
 
 ## Related Documentation
 

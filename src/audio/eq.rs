@@ -14,34 +14,51 @@ pub const EQ_MAX_DB: f32 = 12.0;
 const LOW_SHELF_HZ: f64 = 100.0;
 const HIGH_SHELF_HZ: f64 = 10_000.0;
 const PEAKING_Q: f64 = 0.85;
-const HEADROOM_MARGIN_DB: f64 = 0.0;
-
-const RESPONSE_PROBE_HZ: [f64; 24] = [
-    25.0, 35.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0, 500.0, 630.0,
-    800.0, 1000.0, 1600.0, 2500.0, 4000.0, 6300.0, 8500.0, 10000.0, 12500.0, 16000.0,
-];
 
 // Car-radio / Hi-Fi loudness contour (Fletcher-Munson compensation)
-const LOUDNESS_LOW_SHELF_HZ: f64 = 110.0;
-const LOUDNESS_HIGH_SHELF_HZ: f64 = 8_500.0;
-const LOUDNESS_SHELF_SLOPE: f64 = 0.85;
-const LOUDNESS_LOW_MIN_DB: f64 = 6.0;
-const LOUDNESS_LOW_MAX_DB: f64 = 10.0;
-const LOUDNESS_HIGH_MIN_DB: f64 = 3.5;
-const LOUDNESS_HIGH_MAX_DB: f64 = 5.5;
-
-/// Compute dynamic loudness bass/treble boost in dB from player volume (`0.0..=1.5`).
-/// Scales from strongest contour at quiet listening (`<=20%`) to a milder contour at `>=100%`.
-pub fn loudness_gains_db(volume: f32) -> (f64, f64) {
-    let v = if volume.is_finite() {
-        volume.clamp(0.2, 1.0) as f64
+const LOUDNESS_LOW_SHELF_HZ: f64 = 200.0;
+const LOUDNESS_HIGH_SHELF_HZ: f64 = 4_200.0;
+const LOUDNESS_SHELF_SLOPE: f64 = 1.0;
+/// Perceptual logarithmic/quadratic volume curve:
+/// - `0.0` -> `0.0` (silence)
+/// - `0.0..=1.0` -> `vol^2` (natural dB scaling; `1.0` = exact `1.0` unity gain)
+/// - `1.0..=1.5` -> linear boost up to `+3.5 dB` guarded by `soft_limit`
+#[inline]
+pub fn perceptual_gain(vol: f32) -> f32 {
+    let v = vol.clamp(0.0, 1.5);
+    if v <= 0.0 {
+        0.0
+    } else if v <= 1.0 {
+        v * v
     } else {
-        1.0
+        v
+    }
+}
+
+/// Piecewise-linear compensation (volume, bass dB, treble dB).
+pub fn loudness_gains_db(volume: f32) -> (f64, f64) {
+    const CURVE: [(f32, f64, f64); 6] = [
+        (0.2, 12., 7.),
+        (0.4, 11., 6.5),
+        (0.6, 10., 6.),
+        (0.8, 9.5, 5.75),
+        (1., 9., 5.5),
+        (1.5, 7., 4.5),
+    ];
+    let v = if volume.is_finite() {
+        volume.clamp(0.2, 1.5)
+    } else {
+        1.
     };
-    let t = (1.0 - v) / 0.8;
-    let low_db = LOUDNESS_LOW_MIN_DB + t * (LOUDNESS_LOW_MAX_DB - LOUDNESS_LOW_MIN_DB);
-    let high_db = LOUDNESS_HIGH_MIN_DB + t * (LOUDNESS_HIGH_MAX_DB - LOUDNESS_HIGH_MIN_DB);
-    (low_db, high_db)
+    for pair in CURVE.windows(2) {
+        let (x, a, b) = pair[0];
+        let (y, c, d) = pair[1];
+        if v <= y {
+            let t = f64::from((v - x) / (y - x));
+            return (a + t * (c - a), b + t * (d - b));
+        }
+    }
+    unreachable!("clamped volume falls within the contour")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -307,24 +324,6 @@ impl StereoBiquad {
     }
 
     #[inline]
-    fn magnitude_sq(&self, w: f64) -> f64 {
-        if !self.active {
-            return 1.0;
-        }
-        let cos1 = w.cos();
-        let sin1 = w.sin();
-        let cos2 = (2.0 * w).cos();
-        let sin2 = (2.0 * w).sin();
-        let num_re = self.b0 + self.b1 * cos1 + self.b2 * cos2;
-        let num_im = -(self.b1 * sin1 + self.b2 * sin2);
-        let den_re = 1.0 + self.a1 * cos1 + self.a2 * cos2;
-        let den_im = -(self.a1 * sin1 + self.a2 * sin2);
-        let num_sq = num_re * num_re + num_im * num_im;
-        let den_sq = (den_re * den_re + den_im * den_im).max(1e-30);
-        num_sq / den_sq
-    }
-
-    #[inline]
     fn process_frame(&mut self, l: f64, r: f64) -> (f64, f64) {
         if !self.active {
             return (l, r);
@@ -342,7 +341,8 @@ impl StereoBiquad {
 }
 
 /// 7-band cascaded stereo biquad graphic equalizer (`63 Hz` .. `16 kHz`)
-/// with optional dynamic Loudness contour, gentle auto-headroom preamp, and bit-exact bypass.
+/// with optional dynamic Loudness contour, and bit-exact bypass.
+#[derive(Clone)]
 pub struct GraphicEq {
     sample_rate: u32,
     bands: [f32; EQ_BAND_COUNT],
@@ -351,16 +351,12 @@ pub struct GraphicEq {
     loudness_volume: f32,
     loudness_low: StereoBiquad,
     loudness_high: StereoBiquad,
-    target_preamp: f64,
-    current_preamp: f64,
-    preamp_smooth_coeff: f64,
     bypass: bool,
 }
 
 impl GraphicEq {
     pub fn new(sample_rate: u32) -> Self {
         let sr = sample_rate.max(8000);
-        let preamp_smooth_coeff = 1.0 - (-1.0 / (sr as f64 * 0.003)).exp();
         let mut eq = Self {
             sample_rate: sr,
             bands: [0.0; EQ_BAND_COUNT],
@@ -369,9 +365,6 @@ impl GraphicEq {
             loudness_volume: 1.0,
             loudness_low: StereoBiquad::unity(),
             loudness_high: StereoBiquad::unity(),
-            target_preamp: 1.0,
-            current_preamp: 1.0,
-            preamp_smooth_coeff,
             bypass: true,
         };
         eq.recompute_coeffs();
@@ -386,7 +379,6 @@ impl GraphicEq {
         let next = sample_rate.max(8000);
         if self.sample_rate != next {
             self.sample_rate = next;
-            self.preamp_smooth_coeff = 1.0 - (-1.0 / (next as f64 * 0.003)).exp();
             self.reset_state();
             self.recompute_coeffs();
         }
@@ -429,51 +421,65 @@ impl GraphicEq {
         } else {
             1.0
         };
-        if (self.loudness_volume - v).abs() >= 0.02 {
+        if self.loudness_volume != v {
+            let changed =
+                self.loudness && loudness_gains_db(self.loudness_volume) != loudness_gains_db(v);
             self.loudness_volume = v;
-            if !self.bypass {
+            if changed {
                 self.recompute_coeffs();
             }
         }
     }
 
-    pub fn process_stereo(&mut self, stereo: &mut [f32]) {
-        if self.bypass || stereo.len() < 2 {
-            return;
+    pub(super) fn prepared(
+        rate: u32,
+        bands: [f32; EQ_BAND_COUNT],
+        loudness: bool,
+        volume: f32,
+    ) -> Self {
+        let mut eq = Self::new(rate);
+        eq.bands = bands;
+        eq.loudness = loudness;
+        eq.loudness_volume = volume;
+        eq.recompute_coeffs();
+        eq
+    }
+
+    pub(super) fn playback_gain(&self) -> f64 {
+        f64::from(perceptual_gain(self.loudness_volume))
+    }
+
+    pub(super) fn same_filters(&self, other: &Self) -> bool {
+        self.sample_rate == other.sample_rate
+            && self.bands == other.bands
+            && self.loudness == other.loudness
+            && (!self.loudness
+                || loudness_gains_db(self.loudness_volume)
+                    == loudness_gains_db(other.loudness_volume))
+    }
+
+    // Keep filter history independent of player volume.
+    pub(super) fn frame(&mut self, left: f32, right: f32) -> (f64, f64) {
+        if self.bypass {
+            return (left as f64, right as f64);
         }
-        let frames = stereo.len() / 2;
-        if (self.current_preamp - self.target_preamp).abs() < 1e-6 {
-            self.current_preamp = self.target_preamp;
-            let preamp = self.current_preamp;
-            for f in 0..frames {
-                let idx = f * 2;
-                let mut l = stereo[idx] as f64 * preamp;
-                let mut r = stereo[idx + 1] as f64 * preamp;
-                for filter in &mut self.filters {
-                    (l, r) = filter.process_frame(l, r);
-                }
-                (l, r) = self.loudness_low.process_frame(l, r);
-                (l, r) = self.loudness_high.process_frame(l, r);
-                stereo[idx] = l as f32;
-                stereo[idx + 1] = r as f32;
-            }
-        } else {
-            for f in 0..frames {
-                self.current_preamp +=
-                    (self.target_preamp - self.current_preamp) * self.preamp_smooth_coeff;
-                let idx = f * 2;
-                let mut l = stereo[idx] as f64 * self.current_preamp;
-                let mut r = stereo[idx + 1] as f64 * self.current_preamp;
-                for filter in &mut self.filters {
-                    (l, r) = filter.process_frame(l, r);
-                }
-                (l, r) = self.loudness_low.process_frame(l, r);
-                (l, r) = self.loudness_high.process_frame(l, r);
-                stereo[idx] = l as f32;
-                stereo[idx + 1] = r as f32;
-            }
-            if (self.current_preamp - self.target_preamp).abs() < 1e-6 {
-                self.current_preamp = self.target_preamp;
+        let mut l = left as f64;
+        let mut r = right as f64;
+        for filter in &mut self.filters {
+            (l, r) = filter.process_frame(l, r);
+        }
+        (l, r) = self.loudness_low.process_frame(l, r);
+        (l, r) = self.loudness_high.process_frame(l, r);
+        (l, r)
+    }
+
+    /// Boosts can exceed full scale. Apply playback volume and limiting downstream.
+    pub fn process_stereo(&mut self, stereo: &mut [f32]) {
+        if !self.bypass {
+            for pair in stereo.as_chunks_mut::<2>().0 {
+                let (l, r) = self.frame(pair[0], pair[1]);
+                pair[0] = l as f32;
+                pair[1] = r as f32;
             }
         }
     }
@@ -482,8 +488,6 @@ impl GraphicEq {
         let bands_flat = self.bands.iter().all(|g| g.abs() < 0.05);
         if bands_flat && !self.loudness {
             self.bypass = true;
-            self.target_preamp = 1.0;
-            self.current_preamp = 1.0;
             for f in &mut self.filters {
                 f.set_unity_coeffs();
             }
@@ -527,38 +531,6 @@ impl GraphicEq {
         } else {
             self.loudness_low.set_unity_coeffs();
             self.loudness_high.set_unity_coeffs();
-        }
-
-        let mut max_mag_sq = 1.0_f64;
-        for &f in &RESPONSE_PROBE_HZ {
-            if f >= 0.45 * fs {
-                continue;
-            }
-            let w = 2.0 * PI * f / fs;
-            let mut mag_sq = 1.0_f64;
-            for filter in &self.filters {
-                mag_sq *= filter.magnitude_sq(w);
-            }
-            mag_sq *= self.loudness_low.magnitude_sq(w);
-            mag_sq *= self.loudness_high.magnitude_sq(w);
-            if mag_sq > max_mag_sq {
-                max_mag_sq = mag_sq;
-            }
-        }
-        let peak_boost_db = 10.0 * max_mag_sq.log10();
-
-        let vol = self.loudness_volume;
-        let vol_headroom_db = if vol < 1.0 {
-            let lin = (vol * vol).max(1e-4) as f64;
-            (-20.0 * lin.log10()).min(24.0)
-        } else {
-            0.0
-        };
-        let preamp_db = -(peak_boost_db - HEADROOM_MARGIN_DB - vol_headroom_db).max(0.0);
-        self.target_preamp = 10.0_f64.powf(preamp_db / 20.0);
-        if self.target_preamp < self.current_preamp {
-            // Snap downward immediately so newly boosted biquad gains never produce a startup spike.
-            self.current_preamp = self.target_preamp;
         }
     }
 }

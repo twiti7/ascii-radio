@@ -729,11 +729,14 @@ impl App {
                 let enabled = self.eq_config.toggle_loudness();
                 self.player.set_eq(self.eq_config);
                 self.persist_ui_settings();
-                self.set_toast(if enabled {
-                    "Loudness: ON"
+                if enabled {
+                    let (bass, treble) = crate::audio::eq::loudness_gains_db(self.player.volume());
+                    self.set_toast(format!(
+                        "Loudness ON  Bass +{bass:.1} dB  Treble +{treble:.1} dB"
+                    ));
                 } else {
-                    "Loudness: OFF"
-                });
+                    self.set_toast("Loudness OFF");
+                }
             }
             KeyCode::Char('t') | KeyCode::Char('T') => {
                 self.theme_kind = self.theme_kind.next();
@@ -1151,5 +1154,55 @@ fn read_clipboard_text() -> Option<String> {
         None
     } else {
         Some(trimmed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loudness_key_reaches_audio_sink_and_persists() {
+        let path = std::env::temp_dir().join(format!(
+            "ascii-radio-loudness-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = StationStore {
+            path: path.clone(),
+            stations: vec![],
+            settings: AppSettings::default(),
+        };
+        let mut app = App::new(
+            store,
+            AppConfig {
+                ascii_only: true,
+                eco_mode: true,
+                initial_url: None,
+            },
+        );
+        for (c, on) in [('l', true), ('L', false)] {
+            if !on {
+                app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+            }
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            let started = Instant::now();
+            while app.player.sink_loudness() != on && started.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(app.player.sink_loudness(), on);
+            assert_eq!(
+                StationStore::load_or_create(path.clone())
+                    .unwrap()
+                    .settings
+                    .eq
+                    .loudness,
+                on
+            );
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }
