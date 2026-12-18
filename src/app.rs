@@ -77,8 +77,11 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(mut store: StationStore, cfg: AppConfig) -> Self {
-        let player = PlayerHandle::new();
+    pub fn new(store: StationStore, cfg: AppConfig) -> Self {
+        Self::with_player(store, cfg, PlayerHandle::new())
+    }
+
+    fn with_player(mut store: StationStore, cfg: AppConfig, player: PlayerHandle) -> Self {
         player.set_volume(store.settings.volume);
         player.set_muted(store.settings.muted);
         let analyzer = AudioAnalyzer::new(player.device_sample_rate());

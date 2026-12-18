@@ -75,6 +75,8 @@ flowchart LR
 
 ### Integration Tests (`tests/`)
 
+Automated UI and playback tests use `PlayerHandle::headless()`. It runs the coordinator, decoder and visualization path without opening an audio device, including on play, resume and reconnect. Normal playback still retries unavailable devices. Hardware tests and the manual performance measurement use real output.
+
 | File | Coverage |
 |---|---|
 | `tests/audio_tests.rs` | FFT/decay analysis, HLS/ID3v2/playlist parsing, ICY demuxing, MPEG-TS demuxing, FDK-AAC/Symphonia registries, `SincResampler`, `GraphicEq`/Loudness/`PeakLimiter`, `AudioRing`/`VisRing`/`OutputWatchdog`, `PlayerHandle` lifecycle |

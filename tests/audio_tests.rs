@@ -679,7 +679,8 @@ fn test_pause_disconnects_and_resume_reconnects_live() {
         handle: Some(server_handle),
     };
 
-    let player = PlayerHandle::new();
+    let player = PlayerHandle::headless();
+    assert_eq!(player.output_format_label(), "HEADLESS");
     let station = Station {
         name: "Local Live WAV".to_string(),
         url: format!("http://{addr}/live.wav"),
@@ -716,6 +717,7 @@ fn test_pause_disconnects_and_resume_reconnects_live() {
     // 3. Resume -> starts a fresh connection (Buffering -> Playing)
     player.toggle_pause();
     let resume_states = wait_for_state(&player, PlaybackState::Playing, Duration::from_secs(5));
+    assert_eq!(player.output_format_label(), "HEADLESS");
     assert!(
         resume_states.contains(&PlaybackState::Buffering),
         "Expected Buffering before Playing on resume, got {resume_states:?}"
@@ -770,7 +772,7 @@ fn test_pause_during_buffering_drops_stale_session_events() {
         handle: Some(server_handle),
     };
 
-    let player = PlayerHandle::new();
+    let player = PlayerHandle::headless();
     let station = Station {
         name: "Slow Buffering WAV".to_string(),
         url: format!("http://{addr}/slow.wav"),

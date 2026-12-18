@@ -96,6 +96,12 @@ pub struct PlayerHandle {
     muted: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    System,
+    Headless,
+}
+
 impl Default for PlayerHandle {
     fn default() -> Self {
         Self::new()
@@ -104,13 +110,25 @@ impl Default for PlayerHandle {
 
 impl PlayerHandle {
     pub fn new() -> Self {
+        Self::start(OutputMode::System)
+    }
+
+    /// Run playback and visualization without ever opening a system audio device.
+    pub fn headless() -> Self {
+        Self::start(OutputMode::Headless)
+    }
+
+    fn start(mode: OutputMode) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<PlayerCommand>();
         let (event_tx, event_rx) = mpsc::channel::<TaggedEvent>();
         let (init_tx, init_rx) = mpsc::sync_channel::<Arc<AudioSink>>(1);
 
         thread::spawn(move || {
             // Keep `AudioOutput` (and its `!Send` cpal::Stream) pinned to this coordinator thread
-            let mut output = AudioOutput::new();
+            let mut output = match mode {
+                OutputMode::System => AudioOutput::new(),
+                OutputMode::Headless => AudioOutput::headless_fallback(),
+            };
             let sink = output.sink();
             let _ = init_tx.send(Arc::clone(&sink));
 
@@ -158,6 +176,9 @@ impl PlayerHandle {
             };
 
             let ensure_output = |output: &mut AudioOutput, watchdog: &mut OutputWatchdog| {
+                if mode == OutputMode::Headless {
+                    return;
+                }
                 if !sink.is_device_available()
                     || sink.has_stream_error()
                     || output.default_device_changed()
@@ -231,7 +252,10 @@ impl PlayerHandle {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
 
-                if last_health_check.elapsed() >= Duration::from_millis(250) {
+                // Only system playback should retry a missing device.
+                if mode == OutputMode::System
+                    && last_health_check.elapsed() >= Duration::from_millis(250)
+                {
                     last_health_check = Instant::now();
                     let playback_active = active_station.is_some() && !sink.is_paused();
                     match watchdog.poll(

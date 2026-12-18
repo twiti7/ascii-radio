@@ -15,13 +15,14 @@ fn loudness_key_reaches_audio_sink_and_persists() {
         stations: vec![],
         settings: AppSettings::default(),
     };
-    let mut app = App::new(
+    let mut app = App::with_player(
         store,
         AppConfig {
             ascii_only: true,
             eco_mode: true,
             initial_url: None,
         },
+        PlayerHandle::headless(),
     );
     for (c, on) in [('l', true), ('L', false)] {
         if !on {
@@ -45,7 +46,7 @@ fn loudness_key_reaches_audio_sink_and_persists() {
     std::fs::remove_file(path).unwrap();
 }
 
-fn fixture(test: &str) -> App {
+fn fixture(test: &str, player: PlayerHandle) -> App {
     let path = std::env::temp_dir().join(format!("ascii-radio-{test}-{}.json", std::process::id()));
     let mut store = StationStore {
         path,
@@ -56,13 +57,14 @@ fn fixture(test: &str) -> App {
     store.stations[2].country = "Other".into();
     store.settings.muted = true;
     store.save().unwrap();
-    App::new(
+    App::with_player(
         store,
         AppConfig {
             ascii_only: true,
             eco_mode: false,
             initial_url: None,
         },
+        player,
     )
 }
 
@@ -84,7 +86,7 @@ fn screen(app: &mut App, w: u16, h: u16) -> String {
 
 #[test]
 fn failed_delete_keeps_indices_and_preferences_retry_after_delay() {
-    let mut app = fixture("failed-delete");
+    let mut app = fixture("failed-delete", PlayerHandle::headless());
     let path = app.store.path.clone();
     app.store.path = path.join("blocked");
     key(&mut app, KeyCode::End);
@@ -113,7 +115,7 @@ fn failed_delete_keeps_indices_and_preferences_retry_after_delay() {
 
 #[test]
 fn keyboard_mouse_filter_form_and_small_terminal() {
-    let mut app = fixture("input");
+    let mut app = fixture("input", PlayerHandle::headless());
     let path = app.store.path.clone();
     app.handle_event(Event::Key(KeyEvent::new_with_kind(
         KeyCode::Down,
@@ -177,7 +179,7 @@ fn measure_playback_resources() {
     use std::io::{BufRead, Write};
     let mode = std::env::var("ASCII_RADIO_MEASURE").unwrap();
     assert!(matches!(mode.as_str(), "idle" | "eco" | "spectrum"));
-    let mut app = fixture(&mode);
+    let mut app = fixture(&mode, PlayerHandle::new());
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 36)).unwrap();
     if mode != "idle" {
         if mode == "eco" {

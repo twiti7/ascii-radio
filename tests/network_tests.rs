@@ -250,8 +250,7 @@ fn reconnect_after_truncated_icy_metadata() {
             reply(s, "audio/wav\r\nicy-name: Recovered", &wav());
         }
     });
-    let player = PlayerHandle::new();
-    player.set_muted(true);
+    let player = PlayerHandle::headless();
     player.play(station(server.url("/live")));
     wait_for(&player, |ev| {
         matches!(ev, PlayerEvent::StateChanged(PlaybackState::Reconnecting))
@@ -264,6 +263,8 @@ fn reconnect_after_truncated_icy_metadata() {
         matches!(ev, PlayerEvent::StateChanged(PlaybackState::Playing))
     });
     assert!(player.diagnostics().reconnects >= 1);
+    // The reconnect delay spans multiple output watchdog polls.
+    assert_eq!(player.output_format_label(), "HEADLESS");
 }
 
 #[test]
@@ -287,8 +288,7 @@ fn switch_and_live_pause_while_downloads_are_pending() {
             reply(s, "audio/wav\r\nicy-name: live", &wav());
         }
     });
-    let player = PlayerHandle::new();
-    player.set_muted(true);
+    let player = PlayerHandle::headless();
     let timeout = Duration::from_secs(5);
     for path in ["/old", "/new"] {
         player.play(station(server.url(path)));
