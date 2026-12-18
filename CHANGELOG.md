@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Press `i` to display buffer fill, underruns and automatic reconnects.
+- Added local HTTP, ICY, HLS, Station Store and TUI regression tests, callback allocation checks and a [repeatable performance measurement](docs/performance.md).
+
+### Fixed
+
+- Follow the system default output on Windows and macOS even when the previous device is still connected and working.
+- Commit station edits and preferences only after replacing the JSON file successfully. Report save errors, retry preferences and retain valid selection indices on failure.
+- Require decoded audio for successful probes, report ICY track titles, and distinguish PLS and plain M3U8 from direct audio and HLS.
+- Prefer consistent frame boundaries when joining MP3 and AAC streams. Resolve HLS segment paths after redirects and skip unavailable initial segments during probes.
+- Process large device buffers without heap allocation and fade raw input across underruns and resumption without applying gain twice.
+- Attempt terminal cleanup after partial initialization failures.
+
 ## [0.1.4] - 2026-12-14
 
 ### Added

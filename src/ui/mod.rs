@@ -180,6 +180,8 @@ pub struct UiSnapshot<'a> {
     pub analyzer: &'a AudioAnalyzer,
     pub tick: usize,
     pub modal: &'a ActiveModal,
+    pub diagnostics: Option<crate::audio::output::AudioDiagnostics>,
+    pub save_error: Option<&'a str>,
     pub status_toast: Option<&'a str>,
     pub last_error: Option<&'a str>,
 }
@@ -835,10 +837,32 @@ fn render_visualizer_pane(frame: &mut Frame<'_>, area: Rect, snap: &UiSnapshot<'
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, snap: &UiSnapshot<'_>) {
+    if let Some(error) = snap.save_error {
+        frame.render_widget(
+            Paragraph::new(error).style(Style::default().fg(snap.theme.err_badge)),
+            area,
+        );
+        return;
+    }
+    if let Some(stats) = snap.diagnostics.filter(|_| !snap.search_active) {
+        let fill = stats
+            .buffered_percent
+            .map(|percent| format!("{percent}%"))
+            .unwrap_or_else(|| "--".into());
+        let line = format!(
+            " Buffer {fill:>4} | Underruns {} | Reconnects {} | [i] Hide",
+            stats.underruns, stats.reconnects
+        );
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().fg(snap.theme.primary)),
+            area,
+        );
+        return;
+    }
     let help = if snap.search_active {
         " [Type] Filter stations  [Up/Down] Select  [Enter] Play  [Esc] Cancel filter "
     } else {
-        " [Enter]Play [Space]Pause [s]Stop [+/-]Vol [m]Mute [c]Country [a]Add [p]Paste [e]Edit [d]Del [*]Fav [/]Find [v]VU [g]EQ [l]Loud [t]Theme [f]Font [?]Help [q]Quit "
+        " [Enter]Play [Space]Pause [s]Stop [+/-]Vol [m]Mute [c]Country [a]Add [p]Paste [e]Edit [d]Del [*]Fav [/]Find [v]VU [i]Stats [g]EQ [l]Loud [t]Theme [f]Font [?]Help [q]Quit "
     };
     let line = Line::from(Span::styled(
         truncate_chars(help, area.width as usize),
@@ -1190,6 +1214,7 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         ("* (asterisk)", "Toggle favorite station"),
         ("c", "Cycle country filter"),
         ("/", "Live search / filter stations"),
+        ("i", "Toggle audio diagnostics"),
         ("v", "Cycle 6 VU meter / spectrum modes"),
         ("g", "7-band Graphic Equalizer & presets"),
         ("l", "Toggle Loudness contour (dynamic bass/treble)"),

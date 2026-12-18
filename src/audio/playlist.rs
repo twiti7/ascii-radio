@@ -45,10 +45,28 @@ pub fn resolve_stream_source(agent: &ureq::Agent, url: &str) -> Result<ResolvedS
         let content_type = resp
             .header("content-type")
             .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
             .to_ascii_lowercase();
 
-        // Guard against misnamed direct audio streams
-        if content_type.starts_with("audio/") && !content_type.contains("mpegurl") {
+        // Some playlist MIME types also use the audio/ prefix.
+        let playlist_mime = matches!(
+            content_type.as_str(),
+            "audio/x-scpls"
+                | "audio/scpls"
+                | "audio/x-pls"
+                | "audio/pls"
+                | "audio/mpegurl"
+                | "audio/x-mpegurl"
+                | "audio/m3u8"
+                | "audio/m3u"
+                | "audio/x-m3u"
+                | "audio/x-m3u8"
+                | "audio/x-xspf+xml"
+        );
+        if content_type.starts_with("audio/") && !playlist_mime {
             return Ok(ResolvedSource::DirectStream {
                 url: final_url,
                 title_hint,
@@ -67,7 +85,7 @@ pub fn resolve_stream_source(agent: &ureq::Agent, url: &str) -> Result<ResolvedS
             .unwrap_or(&final_url)
             .to_ascii_lowercase();
 
-        if path_lower.ends_with(".m3u8") || is_hls_content(&body) {
+        if is_hls_content(&body) {
             return Ok(ResolvedSource::HlsPlaylist {
                 url: final_url,
                 content: body,
@@ -108,14 +126,8 @@ pub fn resolve_stream_source(agent: &ureq::Agent, url: &str) -> Result<ResolvedS
 }
 
 pub fn is_hls_content(body: &str) -> bool {
-    body.lines().any(|line| {
-        let t = line.trim();
-        t.starts_with("#EXT-X-TARGETDURATION")
-            || t.starts_with("#EXT-X-STREAM-INF")
-            || t.starts_with("#EXT-X-MEDIA-SEQUENCE")
-            || t.starts_with("#EXT-X-VERSION")
-            || t.starts_with("#EXT-X-MEDIA:")
-    })
+    body.lines()
+        .any(|line| line.trim_start().starts_with("#EXT-X-"))
 }
 
 pub fn parse_pls(body: &str, base_url: &str) -> Option<(String, Option<String>)> {

@@ -4,7 +4,9 @@ use crate::ui::theme::ThemeKind;
 use crate::ui::visualizer::VisualizerMode;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn default_volume() -> f32 {
     1.0
@@ -129,112 +131,124 @@ impl StationStore {
 
     /// Save stations and UI settings atomically (write temp file then rename/replace) as pretty UTF-8 JSON.
     pub fn save(&self) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!("Failed to create directory {}: {}", parent.display(), e)
-                })?;
-            }
-        }
+        let data = self.snapshot();
+        self.write(&data)
+    }
 
-        let wrapper = StationsWrapper {
+    fn snapshot(&self) -> StationsWrapper {
+        StationsWrapper {
             settings: self.settings.clone(),
             stations: self.stations.clone(),
-        };
-        let json = serde_json::to_string_pretty(&wrapper)
-            .map_err(|e| format!("Failed to serialize stations: {}", e))?;
-
-        let tmp_path = temp_path_for(&self.path);
-        fs::write(&tmp_path, format!("{json}\n"))
-            .map_err(|e| format!("Failed to write {}: {}", tmp_path.display(), e))?;
-
-        if let Err(rename_err) = fs::rename(&tmp_path, &self.path) {
-            // On Windows, rename can fail if destination exists on older filesystems/locks; fallback to copy/overwrite
-            if let Err(write_err) = fs::write(&self.path, format!("{json}\n")) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "Failed to save {}: rename={}, write={}",
-                    self.path.display(),
-                    rename_err,
-                    write_err
-                ));
-            }
-            let _ = fs::remove_file(&tmp_path);
         }
-
-        Ok(())
     }
 
-    pub fn add_station(&mut self, mut station: Station) -> Result<usize, String> {
-        station.url = station.url.trim().to_string();
-        if station.name.trim().is_empty() {
-            station.name = derive_name_from_url(&station.url);
-        } else {
-            station.name = station.name.trim().to_string();
-        }
-        station.country = station.country.trim().to_string();
-        station.genre = station.genre.trim().to_string();
-        if station.format.trim().is_empty() {
-            station.format = guess_format_from_url(&station.url);
-        }
-        self.stations.push(station);
-        self.save()?;
-        Ok(self.stations.len() - 1)
+    fn write(&self, data: &StationsWrapper) -> Result<(), String> {
+        let mut json = serde_json::to_vec_pretty(data)
+            .map_err(|e| format!("Failed to serialize stations: {e}"))?;
+        json.push(b'\n');
+        replace_file(&self.path, |file| file.write_all(&json))
+            .map_err(|e| format!("Save failed: {e} ({})", self.path.display()))
     }
 
-    pub fn update_station(&mut self, index: usize, mut station: Station) -> Result<(), String> {
-        if index >= self.stations.len() {
-            return Err("Station index out of range".to_string());
-        }
-        station.url = station.url.trim().to_string();
-        if station.name.trim().is_empty() {
-            station.name = derive_name_from_url(&station.url);
-        } else {
-            station.name = station.name.trim().to_string();
-        }
-        station.country = station.country.trim().to_string();
-        station.genre = station.genre.trim().to_string();
-        if station.format.trim().is_empty() {
-            station.format = guess_format_from_url(&station.url);
-        }
-        self.stations[index] = station;
-        self.save()
+    fn commit<T>(
+        &mut self,
+        edit: impl FnOnce(&mut StationsWrapper) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut next = self.snapshot();
+        let result = edit(&mut next)?;
+        self.write(&next)?;
+        self.stations = next.stations;
+        self.settings = next.settings;
+        Ok(result)
+    }
+
+    pub fn add_station(&mut self, station: Station) -> Result<usize, String> {
+        self.commit(|data| {
+            data.stations.push(normalize_station(station));
+            Ok(data.stations.len() - 1)
+        })
+    }
+
+    pub fn update_station(&mut self, index: usize, station: Station) -> Result<(), String> {
+        self.commit(|data| {
+            *data.station_mut(index)? = normalize_station(station);
+            Ok(())
+        })
     }
 
     pub fn remove_station(&mut self, index: usize) -> Result<Station, String> {
-        if index >= self.stations.len() {
-            return Err("Station index out of range".to_string());
-        }
-        let removed = self.stations.remove(index);
-        self.save()?;
-        Ok(removed)
+        self.commit(|data| {
+            data.station_mut(index)?;
+            let removed = data.stations.remove(index);
+            if data.settings.last_station_url.as_deref() == Some(&removed.url) {
+                data.settings.last_station_url = None;
+            }
+            Ok(removed)
+        })
     }
 
     pub fn toggle_favorite(&mut self, index: usize) -> Result<bool, String> {
-        if index >= self.stations.len() {
-            return Err("Station index out of range".to_string());
-        }
-        self.stations[index].favorite = !self.stations[index].favorite;
-        let fav = self.stations[index].favorite;
-        self.save()?;
-        Ok(fav)
+        self.commit(|data| {
+            let station = data.station_mut(index)?;
+            station.favorite = !station.favorite;
+            Ok(station.favorite)
+        })
     }
 
     pub fn update_settings(&mut self, settings: AppSettings) -> Result<(), String> {
-        self.settings = settings;
-        self.save()
+        self.commit(|data| {
+            data.settings = settings;
+            Ok(())
+        })
     }
 }
 
-fn temp_path_for(path: &Path) -> PathBuf {
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("stations.json");
-    let tmp_name = format!(".{file_name}.tmp");
-    match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
+impl StationsWrapper {
+    fn station_mut(&mut self, index: usize) -> Result<&mut Station, String> {
+        self.stations
+            .get_mut(index)
+            .ok_or_else(|| "Station index out of range".to_string())
+    }
+}
+
+fn normalize_station(mut station: Station) -> Station {
+    station.url = station.url.trim().to_string();
+    if station.name.trim().is_empty() {
+        station.name = derive_name_from_url(&station.url);
+    } else {
+        station.name = station.name.trim().to_string();
+    }
+    station.country = station.country.trim().to_string();
+    station.genre = station.genre.trim().to_string();
+    if station.format.trim().is_empty() {
+        station.format = guess_format_from_url(&station.url);
+    }
+    station
+}
+
+fn replace_file(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Exclusive creation also protects against stale files after a PID is reused.
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".ascii-radio-{}-{id}.tmp", std::process::id()));
+        let mut file = match fs::File::create_new(&tmp) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => result?,
+        };
+        let written = write(&mut file).and_then(|_| file.sync_all());
+        drop(file);
+        let result = written.and_then(|_| fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        return result;
     }
 }
 
@@ -864,4 +878,26 @@ pub fn default_stations() -> Vec<Station> {
             false,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_temp_write_preserves_previous_json() {
+        let dir = std::env::temp_dir().join(format!("ascii-short-write-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("stations.json");
+        fs::write(&path, b"[]").unwrap();
+        let error = replace_file(&path, |file| {
+            file.write_all(b"[{")?;
+            Err(io::Error::from(io::ErrorKind::WriteZero))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(fs::read(&path).unwrap(), b"[]");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 }

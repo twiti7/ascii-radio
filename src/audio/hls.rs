@@ -370,9 +370,7 @@ pub fn resolve_hls_media(
             return Err("Cancelled".to_string());
         }
         if let Some(variant_url) = select_hls_variant(&content, &url) {
-            let body = fetch_text(agent, &variant_url)?;
-            url = variant_url;
-            content = body;
+            (url, content) = fetch_playlist(agent, &variant_url)?;
         } else {
             break;
         }
@@ -455,10 +453,10 @@ where
 
         while !is_stopped(&cancel, &stop_thread) {
             if !first_fetch {
-                match fetch_text(&agent, &media_url) {
-                    Ok(txt) => {
+                match fetch_playlist(&agent, &media_url) {
+                    Ok((base, txt)) => {
                         consecutive_fetch_errors = 0;
-                        playlist = parse_hls_media_playlist(&txt, &media_url);
+                        playlist = parse_hls_media_playlist(&txt, &base);
                     }
                     Err(_) => {
                         consecutive_fetch_errors += 1;
@@ -485,14 +483,17 @@ where
                     }
                 }
 
-                if let Some(t) = &seg.title {
-                    if !t.is_empty() && *t != last_title {
-                        last_title = t.clone();
-                        on_title(t.clone());
-                    }
-                }
-
                 if let Ok(bytes) = fetch_bytes(&agent, &seg.url) {
+                    if is_stopped(&cancel, &stop_thread) {
+                        break;
+                    }
+                    if let Some(t) = &seg.title {
+                        if !t.is_empty() && *t != last_title {
+                            last_title = t.clone();
+                            on_title(t.clone());
+                        }
+                    }
+
                     downloaded_any = true;
                     consecutive_seg_errors = 0;
                     last_seq = Some(seg.seq);
@@ -585,8 +586,8 @@ where
 
     while !cancel.load(Ordering::Relaxed) {
         if !first_fetch {
-            let txt = fetch_text(agent, media_url)?;
-            playlist = parse_hls_media_playlist(&txt, media_url);
+            let (base, txt) = fetch_playlist(agent, media_url)?;
+            playlist = parse_hls_media_playlist(&txt, &base);
         }
         first_fetch = false;
 
@@ -602,13 +603,6 @@ where
                     continue;
                 }
             }
-            if let Some(t) = &seg.title {
-                if !t.is_empty() && *t != last_title {
-                    last_title = t.clone();
-                    on_title(t.clone());
-                }
-            }
-
             if let Some(map_url) = &seg.map_url {
                 if cached_map_url.as_ref() != Some(map_url) {
                     cached_map_bytes = fetch_bytes(agent, map_url)?;
@@ -617,6 +611,16 @@ where
             }
 
             let seg_bytes = fetch_bytes(agent, &seg.url)?;
+            if cancel.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if let Some(t) = &seg.title {
+                if !t.is_empty() && *t != last_title {
+                    last_title = t.clone();
+                    on_title(t.clone());
+                }
+            }
+
             downloaded_any = true;
             bytes_counter.fetch_add(seg_bytes.len() as u64, Ordering::Relaxed);
             last_seq = Some(seg.seq);
@@ -646,18 +650,23 @@ where
 }
 
 pub fn fetch_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
+    fetch_playlist(agent, url).map(|(_, body)| body)
+}
+
+fn fetch_playlist(agent: &ureq::Agent, url: &str) -> Result<(String, String), String> {
     let resp = agent
         .get(url)
         .set("User-Agent", "AsciiRadio/1.0")
         .set("Accept", "*/*")
         .call()
         .map_err(|e| format!("HTTP GET failed ({url}): {e}"))?;
+    let base = resp.get_url().to_owned();
     let mut s = String::new();
     resp.into_reader()
         .take(1024 * 1024)
         .read_to_string(&mut s)
         .map_err(|e| format!("Failed reading text ({url}): {e}"))?;
-    Ok(s)
+    Ok((base, s))
 }
 
 pub fn fetch_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {

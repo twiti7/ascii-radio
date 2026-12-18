@@ -168,6 +168,7 @@ fn main() {
     }));
 
     if let Err(e) = setup_terminal() {
+        let _ = restore_terminal();
         eprintln!("Failed to initialize terminal: {e}");
         process::exit(1);
     }
@@ -214,15 +215,11 @@ fn setup_terminal() -> io::Result<()> {
 }
 
 fn restore_terminal() -> io::Result<()> {
-    disable_raw_mode()?;
+    let raw = disable_raw_mode();
     let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        DisableBracketedPaste,
-        DisableMouseCapture,
-        LeaveAlternateScreen
-    )?;
-    Ok(())
+    raw.and(execute!(stdout, DisableBracketedPaste))
+        .and(execute!(stdout, DisableMouseCapture))
+        .and(execute!(stdout, LeaveAlternateScreen))
 }
 
 fn print_help() {

@@ -824,6 +824,7 @@ fn test_clear_buffer_for_session_ignores_stale_session() {
     let s2 = sink.start_new_session();
     sink.push_samples_for_session(&[0.75, -0.75, 0.75, -0.75], s2, &cancel);
 
+    sink.push_samples_for_session(&[0.1; 4], s1, &cancel);
     // Clearing with stale session id must NOT wipe session 2's samples
     sink.clear_buffer_for_session(s1);
     let mut latest = [0.0_f32; 4];
