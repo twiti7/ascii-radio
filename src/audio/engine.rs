@@ -96,6 +96,12 @@ pub struct PlayerHandle {
     muted: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    System,
+    Headless,
+}
+
 impl Default for PlayerHandle {
     fn default() -> Self {
         Self::new()
@@ -104,13 +110,25 @@ impl Default for PlayerHandle {
 
 impl PlayerHandle {
     pub fn new() -> Self {
+        Self::start(OutputMode::System)
+    }
+
+    /// Run playback and visualization without ever opening a system audio device.
+    pub fn headless() -> Self {
+        Self::start(OutputMode::Headless)
+    }
+
+    fn start(mode: OutputMode) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<PlayerCommand>();
         let (event_tx, event_rx) = mpsc::channel::<TaggedEvent>();
         let (init_tx, init_rx) = mpsc::sync_channel::<Arc<AudioSink>>(1);
 
         thread::spawn(move || {
             // Keep `AudioOutput` (and its `!Send` cpal::Stream) pinned to this coordinator thread
-            let mut output = AudioOutput::new();
+            let mut output = match mode {
+                OutputMode::System => AudioOutput::new(),
+                OutputMode::Headless => AudioOutput::headless_fallback(),
+            };
             let sink = output.sink();
             let _ = init_tx.send(Arc::clone(&sink));
 
@@ -122,6 +140,7 @@ impl PlayerHandle {
                 sink.callback_ticks(),
             );
             let mut last_health_check = Instant::now();
+            let mut last_device_check = Instant::now();
 
             let start_session = |station: Station, active_cancel: &mut Option<Arc<AtomicBool>>| {
                 if let Some(c) = active_cancel.take() {
@@ -156,13 +175,23 @@ impl PlayerHandle {
                 }
             };
 
+            let ensure_output = |output: &mut AudioOutput, watchdog: &mut OutputWatchdog| {
+                if mode == OutputMode::Headless {
+                    return;
+                }
+                if !sink.is_device_available()
+                    || sink.has_stream_error()
+                    || output.default_device_changed()
+                {
+                    try_reopen(output, watchdog);
+                }
+            };
+
             loop {
                 match cmd_rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(cmd) => match cmd {
                         PlayerCommand::Play(station) => {
-                            if !sink.is_device_available() || sink.has_stream_error() {
-                                try_reopen(&mut output, &mut watchdog);
-                            }
+                            ensure_output(&mut output, &mut watchdog);
                             active_station = Some(station.clone());
                             start_session(station, &mut active_cancel);
                         }
@@ -196,9 +225,7 @@ impl PlayerHandle {
                                         event: PlayerEvent::StateChanged(PlaybackState::Paused),
                                     });
                                 } else {
-                                    if !sink.is_device_available() || sink.has_stream_error() {
-                                        try_reopen(&mut output, &mut watchdog);
-                                    }
+                                    ensure_output(&mut output, &mut watchdog);
                                     if let Some(st) = active_station.clone() {
                                         start_session(st, &mut active_cancel);
                                     }
@@ -225,7 +252,10 @@ impl PlayerHandle {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
 
-                if last_health_check.elapsed() >= Duration::from_millis(250) {
+                // Only system playback should retry a missing device.
+                if mode == OutputMode::System
+                    && last_health_check.elapsed() >= Duration::from_millis(250)
+                {
                     last_health_check = Instant::now();
                     let playback_active = active_station.is_some() && !sink.is_paused();
                     match watchdog.poll(
@@ -235,7 +265,18 @@ impl PlayerHandle {
                         sink.callback_ticks(),
                         playback_active,
                     ) {
-                        RecoveryAction::None => {}
+                        RecoveryAction::None => {
+                            // Rebind the output only. Keep the live network session
+                            // and let its resampler pick up the new device rate.
+                            if playback_active
+                                && last_device_check.elapsed() >= Duration::from_secs(1)
+                            {
+                                last_device_check = Instant::now();
+                                if output.default_device_changed() {
+                                    try_reopen(&mut output, &mut watchdog);
+                                }
+                            }
+                        }
                         RecoveryAction::ReopenAudio => {
                             try_reopen(&mut output, &mut watchdog);
                         }
@@ -321,6 +362,10 @@ impl PlayerHandle {
 
     pub fn is_muted(&self) -> bool {
         self.muted.load(Ordering::Relaxed)
+    }
+
+    pub fn diagnostics(&self) -> super::output::AudioDiagnostics {
+        self.sink.diagnostics()
     }
 
     pub fn device_sample_rate(&self) -> u32 {
@@ -460,6 +505,9 @@ fn run_station_session(
             PlayerEvent::StateChanged(PlaybackState::Reconnecting),
         );
         sleep_cancelable(Duration::from_secs(backoff_secs), &cancel);
+        if !cancel.load(Ordering::Acquire) && output.active_session() == session_id {
+            output.record_reconnect();
+        }
         backoff_secs = (backoff_secs * 2).min(8);
     }
 }
@@ -960,93 +1008,8 @@ fn push_decoded_to_output(
         resampler.set_out_rate(target_rate);
     }
     let stereo = resampler.convert_to_stereo(src, spec.rate, ch);
-    output.push_samples_for_session(stereo, session_id, cancel);
+    output.push_at_rate(stereo, target_rate, session_id, cancel);
     Some((spec.rate, ch as u16))
-}
-
-/// Scans up to 8 KB at the start of raw MP3/ADTS streams for a valid frame sync header (`0xFF 0xE0+`
-/// or `ID3` / `OggS` / `fLaC`) so streams joined mid-frame probe cleanly.
-struct SyncAlignReader<R: Read> {
-    inner: R,
-    prefix: Vec<u8>,
-    prefix_pos: usize,
-    aligned: bool,
-}
-
-impl<R: Read> SyncAlignReader<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            prefix: Vec::new(),
-            prefix_pos: 0,
-            aligned: false,
-        }
-    }
-
-    fn align_if_needed(&mut self) -> io::Result<()> {
-        if self.aligned {
-            return Ok(());
-        }
-        self.aligned = true;
-
-        let mut probe_buf = vec![0u8; 8192];
-        let mut filled = 0;
-        while filled < 2048 {
-            match self.inner.read(&mut probe_buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
-                Err(e) => {
-                    if filled == 0 {
-                        return Err(e);
-                    }
-                    break;
-                }
-            }
-        }
-        let slice = &probe_buf[..filled];
-        if slice.is_empty() {
-            return Ok(());
-        }
-
-        // Preserve known container magic headers directly
-        if slice.starts_with(b"OggS")
-            || slice.starts_with(b"fLaC")
-            || slice.starts_with(b"RIFF")
-            || slice.starts_with(b"ID3")
-            || (slice.len() >= 8 && &slice[4..8] == b"ftyp")
-        {
-            self.prefix = slice.to_vec();
-            return Ok(());
-        }
-
-        // Scan for ADTS (0xFFFx) or MPEG audio sync (0xFFE0+)
-        for i in 0..slice.len().saturating_sub(3) {
-            if slice[i] == 0xFF && (slice[i + 1] & 0xE0) == 0xE0 {
-                // Verify plausible MPEG/ADTS header (not 0xFF 0xFF padding)
-                if slice[i + 1] != 0xFF {
-                    self.prefix = slice[i..].to_vec();
-                    return Ok(());
-                }
-            }
-        }
-
-        self.prefix = slice.to_vec();
-        Ok(())
-    }
-}
-
-impl<R: Read> Read for SyncAlignReader<R> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        self.align_if_needed()?;
-        if self.prefix_pos < self.prefix.len() {
-            let n = out.len().min(self.prefix.len() - self.prefix_pos);
-            out[..n].copy_from_slice(&self.prefix[self.prefix_pos..self.prefix_pos + n]);
-            self.prefix_pos += n;
-            return Ok(n);
-        }
-        self.inner.read(out)
-    }
 }
 
 /// Records initial probe bytes lazily (up to `limit`) so a failed hinted probe can rewind and retry without pre-buffering upfront.
@@ -1182,213 +1145,7 @@ fn effective_codec_label(codec: CodecType, core_sr: u32, decoded_sr: u32, suffix
     format!("{base}{suffix}")
 }
 
-/// Connect to a stream URL, resolve playlists/HLS/ICY, probe with Symphonia, and decode a few frames
-/// to verify end-to-end playability (used by `--probe` and `--check-stations`).
-pub fn probe_stream_url(url: &str) -> Result<ProbeResult, String> {
-    let agent = build_http_agent();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let resolved = resolve_stream_source(&agent, url)?;
-    let bytes_counter = Arc::new(AtomicU64::new(0));
-
-    match resolved {
-        ResolvedSource::DirectStream {
-            url: stream_url,
-            title_hint,
-        } => {
-            let icy = open_icy_stream(&agent, &stream_url, &cancel)?;
-            let hint = hint_from_mime_and_url(icy.headers.content_type.as_deref(), &icy.final_url);
-            let mut found_title = title_hint;
-            let demux = IcyDemuxReader::new(
-                icy.reader,
-                icy.headers.metaint,
-                Arc::clone(&cancel),
-                Some(Arc::clone(&bytes_counter)),
-                |t| {
-                    let _ = t;
-                },
-            );
-            let aligned = SyncAlignReader::new(demux);
-            let (codec, sr, ch) = probe_and_decode_frames(Box::new(aligned), hint)?;
-            if found_title.is_none() {
-                found_title = icy.headers.genre.clone();
-            }
-            Ok(ProbeResult {
-                codec,
-                sample_rate: sr,
-                channels: ch,
-                icy_name: icy.headers.name,
-                track_title: found_title,
-                bitrate_kbps: icy.headers.bitrate_kbps,
-                protocol: if icy.headers.metaint.is_some() {
-                    "ICY".to_string()
-                } else {
-                    "HTTP".to_string()
-                },
-            })
-        }
-        ResolvedSource::HlsPlaylist {
-            url: hls_url,
-            content,
-        } => {
-            let (media_url, playlist) = resolve_hls_media(&agent, &hls_url, &content, &cancel)?;
-            let first_seg = playlist
-                .segments
-                .first()
-                .ok_or_else(|| "HLS playlist has no segments".to_string())?
-                .clone();
-
-            if is_fmp4_playlist(&playlist) {
-                let mut combined = Vec::new();
-                if let Some(map_url) = &first_seg.map_url {
-                    combined.extend_from_slice(&crate::audio::hls::fetch_bytes(&agent, map_url)?);
-                }
-                combined
-                    .extend_from_slice(&crate::audio::hls::fetch_bytes(&agent, &first_seg.url)?);
-                let mut hint = Hint::new();
-                hint.with_extension("mp4");
-                let (codec, sr, ch) =
-                    probe_and_decode_frames(Box::new(Cursor::new(combined)), hint)?;
-                Ok(ProbeResult {
-                    codec,
-                    sample_rate: sr,
-                    channels: ch,
-                    icy_name: None,
-                    track_title: first_seg.title,
-                    bitrate_kbps: None,
-                    protocol: "HLS-fMP4".to_string(),
-                })
-            } else {
-                let tx_bytes = crate::audio::hls::fetch_bytes(&agent, &first_seg.url)?;
-                let path_lower = first_seg
-                    .url
-                    .split('?')
-                    .next()
-                    .unwrap_or(&first_seg.url)
-                    .to_ascii_lowercase();
-                let is_ts = path_lower.ends_with(".ts")
-                    || crate::audio::mpegts::looks_like_mpegts(&tx_bytes);
-                let clean = if is_ts {
-                    let mut demux = crate::audio::mpegts::MpegTsAudioDemuxer::new();
-                    let mut out = Vec::new();
-                    demux.push(&tx_bytes, &mut out);
-                    out
-                } else {
-                    crate::audio::hls::strip_leading_id3v2(&tx_bytes).to_vec()
-                };
-                let mut hint = Hint::new();
-                if path_lower.ends_with(".mp3") {
-                    hint.with_extension("mp3");
-                } else if path_lower.ends_with(".aac") {
-                    hint.with_extension("aac");
-                }
-                let _ = media_url;
-                let (codec, sr, ch) = probe_and_decode_frames(
-                    Box::new(SyncAlignReader::new(Cursor::new(clean))),
-                    hint,
-                )?;
-                Ok(ProbeResult {
-                    codec,
-                    sample_rate: sr,
-                    channels: ch,
-                    icy_name: None,
-                    track_title: first_seg.title,
-                    bitrate_kbps: None,
-                    protocol: if is_ts { "HLS-TS" } else { "HLS" }.to_string(),
-                })
-            }
-        }
-    }
-}
-
-fn probe_and_decode_frames(
-    reader: Box<dyn Read + Send>,
-    hint: Hint,
-) -> Result<(String, u32, u16), String> {
-    let shared = SharedPreloadReader::new(reader, 24 * 1024);
-
-    let mss = MediaSourceStream::new(
-        Box::new(ReadOnlySource::new(shared.clone())),
-        Default::default(),
-    );
-    let probed = match crate::audio::aac::get_probe_registry().format(
-        &hint,
-        mss,
-        &FormatOptions::default(),
-        &MetadataOptions::default(),
-    ) {
-        Ok(p) => {
-            shared.finish_recording();
-            p
-        }
-        Err(first_err) => {
-            shared.rewind_preload();
-            let mss_retry = MediaSourceStream::new(
-                Box::new(ReadOnlySource::new(shared.clone())),
-                Default::default(),
-            );
-            let p = crate::audio::aac::get_probe_registry()
-                .format(
-                    &Hint::new(),
-                    mss_retry,
-                    &FormatOptions::default(),
-                    &MetadataOptions::default(),
-                )
-                .map_err(|second_err| format!("Probe failed ({first_err} / {second_err})"))?;
-            shared.finish_recording();
-            p
-        }
-    };
-
-    let mut format = probed.format;
-    let track = format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        .ok_or_else(|| "No audio track".to_string())?
-        .clone();
-
-    let core_sr = track.codec_params.sample_rate.unwrap_or(0);
-    let mut actual_sr = if core_sr > 0 { core_sr } else { 44_100 };
-    let mut actual_ch = track
-        .codec_params
-        .channels
-        .map(|c| c.count() as u16)
-        .unwrap_or(2);
-
-    let mut decoder = crate::audio::aac::get_codec_registry()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|e| format!("Decoder error: {e}"))?;
-
-    // Decode at least 3 non-empty frames so FDK-AAC implicit SBR/PS detection settles
-    let mut decoded_frames = 0_usize;
-    for _ in 0..12 {
-        match format.next_packet() {
-            Ok(pkt) if pkt.track_id() == track.id => {
-                if let Ok(decoded) = decoder.decode(&pkt) {
-                    if decoded.frames() > 0 {
-                        let spec = *decoded.spec();
-                        actual_sr = spec.rate;
-                        actual_ch = spec.channels.count() as u16;
-                        decoded_frames += 1;
-                        if decoded_frames >= 3 {
-                            break;
-                        }
-                    }
-                }
-            }
-            Ok(_) => continue,
-            Err(SymphoniaError::ResetRequired) => {
-                decoder.reset();
-            }
-            Err(e) => {
-                if decoded_frames > 0 {
-                    break;
-                }
-                return Err(format!("Packet read error: {e}"));
-            }
-        }
-    }
-
-    let codec = effective_codec_label(track.codec_params.codec, core_sr, actual_sr, "");
-    Ok((codec, actual_sr, actual_ch))
-}
+mod align;
+use align::SyncAlignReader;
+mod probe;
+pub use probe::probe_stream_url;

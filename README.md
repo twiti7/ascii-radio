@@ -8,7 +8,7 @@ A fast, lightweight, cross-platform terminal radio stream player written in pure
   - **MP3 / MP2 / MP1**, **AAC / ADTS (AAC-LC, HE-AAC v1 SBR, HE-AAC v2 PS via statically linked Fraunhofer FDK-AAC)**, **Ogg/Vorbis**, **FLAC**, **WAV / PCM** — no external DLLs or `ffmpeg` runtime needed
   - **Shoutcast / Icecast** (including legacy `ICY 200 OK` servers and live `StreamTitle` ICY metadata updates)
   - **HLS (`.m3u8`)** — master/media variant selection, continuous `.aac`/`.mp3`/MPEG-TS (`.ts`) segments, and `fMP4` (`.m4s`)
-  - **Playlists**: `.pls`, `.m3u`, `.xspf`
+  - **Playlists**: `.pls`, `.m3u`, plain `.m3u8`, `.xspf`
 - **JSON Station List & Quick Paste** (`stations.json`):
   - Add new streams by pasting a URL (`a`, `p` from clipboard, or `Ctrl+V` directly in the terminal)
   - Edit (`e`), delete (`d`), toggle favorites (`*`), and live search/filter (`/`)
@@ -24,7 +24,7 @@ A fast, lightweight, cross-platform terminal radio stream player written in pure
 - **7-Band Graphic Equalizer (`g`) & Loudness (`l`)**: live `63 Hz` – `16 kHz` (`-12` to `+12 dB`) `f64` biquad EQ with presets (`Flat`, `Bass Boost`, `Vocal / Radio`, `Warm`, `Bright`, `Late Night`), persistent `Custom` tuning, toggleable dynamic volume-aware Loudness contour, and stereo peak limiting
 - **5 Color Themes** (`t`): `Cyber Neon`, `Retro Amber`, `Matrix Green`, `Synthwave`, and `Classic Mono`
 - **Persistent Preferences**: automatically remembers your last played station, volume, mute state, EQ preset/custom bands/loudness, color theme, visualizer mode, and font style in `stations.json`
-- **Low CPU & Memory Footprint**: single ~3 MB stripped binary, no heavy async runtime, adaptive frame pacing (~4 FPS when stopped/idle)
+- **Low CPU & Memory Footprint**: single ~3 MB stripped binary, no heavy async runtime, adaptive frame pacing and event-driven redraws when idle
 
 ---
 
@@ -104,6 +104,7 @@ ascii-radio [OPTIONS] [STREAM_URL]
 | `*` | Toggle favorite |
 | `c` | Cycle country filter (`ALL` / country) |
 | `/` | Live search / filter stations |
+| `i` | Show or hide audio diagnostics in the footer |
 | `v` | Cycle VU meter / audio visualizer mode (1–6) |
 | `g` | Open 7-band Graphic Equalizer (`←/→` band, `↑/↓` dB, `p` preset, `l` loud, `0` zero, `r` flat) |
 | `l` | Toggle dynamic Loudness contour (bass/treble compensation) |
@@ -114,9 +115,19 @@ ascii-radio [OPTIONS] [STREAM_URL]
 
 ---
 
+## Audio diagnostics
+
+On Windows and macOS, the player checks the system default output about once a second during playback and again on play or resume. Switching outputs may briefly interrupt audio while the new device buffers. The station stays connected. On Windows 11, press `Win+Ctrl+V` to choose an output.
+
+Press `i` to see how full the playback buffer is. A dash means the buffer was busy when the UI tried to read it. **Underruns** counts output callbacks that ran short of samples after initial buffering. **Reconnects** counts automatic stream retries. Both counters cover the current app run and reset when you quit.
+
+Use `--probe <url>` to check one stream without opening an audio device. Success requires at least one decoded audio frame. The title field shows ICY metadata when available, with a playlist title as a fallback. Run `--check-stations` to check the whole list. A failed station gives the command exit code `1`.
+
 ## `stations.json` Format
 
 By default, `ascii-radio` uses `stations.json` next to the executable in portable mode (excluding managed package directories like WinGet or Homebrew), and otherwise stores it in your OS config directory (`%APPDATA%\ascii-radio\stations.json` on Windows, `~/Library/Application Support/ascii-radio/stations.json` on macOS, `~/.config/ascii-radio/stations.json` on Linux) so your stations and settings survive `winget upgrade` and `brew upgrade`.
+
+A failed save leaves the previous file and station list intact. The form or footer shows the error. Unsaved preferences stay active and the player retries after three seconds and on exit. When multiple instances save the same file, the last successful save wins.
 
 Both an object with optional `"settings"` and `"stations"`, as well as a plain `[...]` station array, are supported:
 
@@ -209,6 +220,7 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 
 ## Documentation
 
+- [Performance measurements](docs/performance.md) — callback timing, CPU and memory checks
 - [Architecture Overview](docs/architecture.md) — module map, threading model, and audio/UI data flow
 - [Domain Glossary](GLOSSARY.md) — canonical project terminology
 - [Architecture Decision Records](docs/adr/) — key design choices and trade-offs

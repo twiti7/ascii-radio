@@ -679,7 +679,8 @@ fn test_pause_disconnects_and_resume_reconnects_live() {
         handle: Some(server_handle),
     };
 
-    let player = PlayerHandle::new();
+    let player = PlayerHandle::headless();
+    assert_eq!(player.output_format_label(), "HEADLESS");
     let station = Station {
         name: "Local Live WAV".to_string(),
         url: format!("http://{addr}/live.wav"),
@@ -716,6 +717,7 @@ fn test_pause_disconnects_and_resume_reconnects_live() {
     // 3. Resume -> starts a fresh connection (Buffering -> Playing)
     player.toggle_pause();
     let resume_states = wait_for_state(&player, PlaybackState::Playing, Duration::from_secs(5));
+    assert_eq!(player.output_format_label(), "HEADLESS");
     assert!(
         resume_states.contains(&PlaybackState::Buffering),
         "Expected Buffering before Playing on resume, got {resume_states:?}"
@@ -770,7 +772,7 @@ fn test_pause_during_buffering_drops_stale_session_events() {
         handle: Some(server_handle),
     };
 
-    let player = PlayerHandle::new();
+    let player = PlayerHandle::headless();
     let station = Station {
         name: "Slow Buffering WAV".to_string(),
         url: format!("http://{addr}/slow.wav"),
@@ -824,6 +826,7 @@ fn test_clear_buffer_for_session_ignores_stale_session() {
     let s2 = sink.start_new_session();
     sink.push_samples_for_session(&[0.75, -0.75, 0.75, -0.75], s2, &cancel);
 
+    sink.push_samples_for_session(&[0.1; 4], s1, &cancel);
     // Clearing with stale session id must NOT wipe session 2's samples
     sink.clear_buffer_for_session(s1);
     let mut latest = [0.0_f32; 4];

@@ -253,6 +253,18 @@ fn parse_adts_header(buf: &[u8; 7]) -> Option<AdtsHeader> {
     })
 }
 
+/// Confirm a candidate sync against the header at its declared frame boundary.
+pub(super) fn consecutive_adts_frames(data: &[u8]) -> bool {
+    let parse = |bytes: &[u8]| parse_adts_header(bytes.get(..7)?.try_into().ok()?);
+    let Some(first) = parse(data) else {
+        return false;
+    };
+    let size = first.payload_len + if first.has_crc { 9 } else { 7 };
+    data.get(size..)
+        .and_then(parse)
+        .is_some_and(|next| first.sample_rate == next.sample_rate && first.ch_cfg == next.ch_cfg)
+}
+
 fn read_adts_header(reader: &mut MediaSourceStream) -> Result<AdtsHeader> {
     let mut buf = [0u8; 7];
     reader.read_buf_exact(&mut buf)?;

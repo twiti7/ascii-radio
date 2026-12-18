@@ -1,6 +1,7 @@
 use ascii_radio::audio::analyzer::AudioAnalyzer;
 use ascii_radio::audio::engine::PlaybackState;
 use ascii_radio::audio::eq::{EqConfig, EqPreset};
+use ascii_radio::audio::output::AudioDiagnostics;
 use ascii_radio::stations::Station;
 use ascii_radio::ui::font::{marquee_slice, render_big_text, FontStyle};
 use ascii_radio::ui::theme::{Theme, ThemeKind};
@@ -134,6 +135,8 @@ fn test_render_app_all_visualizers_themes_and_modals() {
                         analyzer: &analyzer,
                         tick: 7,
                         modal: &ActiveModal::None,
+                        save_error: None,
+                        diagnostics: None,
                         status_toast: Some("Playing"),
                         last_error: None,
                     };
@@ -185,7 +188,7 @@ fn test_render_app_all_visualizers_themes_and_modals() {
             let backend = TestBackend::new(w, h);
             let mut terminal = Terminal::new(backend).unwrap();
             let mut list_state = ListState::default();
-            let snap = UiSnapshot {
+            let mut snap = UiSnapshot {
                 stations: &stations,
                 filtered_indices: &filtered_indices,
                 list_rows: &list_rows,
@@ -212,6 +215,8 @@ fn test_render_app_all_visualizers_themes_and_modals() {
                 analyzer: &analyzer,
                 tick: 0,
                 modal,
+                save_error: None,
+                diagnostics: None,
                 status_toast: None,
                 last_error: None,
             };
@@ -220,6 +225,34 @@ fn test_render_app_all_visualizers_themes_and_modals() {
                     let _ = render_app(frame, &snap, &mut list_state);
                 })
                 .unwrap();
+            if matches!(modal, ActiveModal::None) {
+                for buffered_percent in [Some(0), Some(90), Some(100), None] {
+                    snap.diagnostics = Some(AudioDiagnostics {
+                        buffered_percent,
+                        ..Default::default()
+                    });
+                    terminal
+                        .draw(|frame| {
+                            render_app(frame, &snap, &mut list_state);
+                        })
+                        .unwrap();
+                    let footer: String = terminal
+                        .backend()
+                        .buffer()
+                        .content
+                        .chunks_exact(w as usize)
+                        .next_back()
+                        .unwrap()
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .collect();
+                    assert_eq!(
+                        footer.find("| Underruns"),
+                        Some(" Buffer 100% ".len()),
+                        "{footer}"
+                    );
+                }
+            }
         }
     }
 }

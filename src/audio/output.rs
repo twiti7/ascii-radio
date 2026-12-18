@@ -5,7 +5,7 @@ use cpal::{Device, SampleFormat, SampleRate, Stream, StreamConfig, SupportedStre
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct AudioDeviceInfo {
@@ -188,6 +188,8 @@ pub struct AudioSink {
     device_available: Arc<AtomicBool>,
     stream_error: Arc<AtomicBool>,
     callback_ticks: Arc<AtomicU64>,
+    underruns: Arc<AtomicU64>,
+    reconnects: Arc<AtomicU64>,
     audio_generation: Arc<AtomicU64>,
     eq_bands_bits: Arc<[AtomicU32; EQ_BAND_COUNT]>,
     eq_loudness: Arc<AtomicBool>,
@@ -195,7 +197,30 @@ pub struct AudioSink {
     eq_generation: Arc<AtomicU64>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AudioDiagnostics {
+    pub buffered_percent: Option<usize>,
+    pub underruns: u64,
+    pub reconnects: u64,
+}
+
 impl AudioSink {
+    pub fn diagnostics(&self) -> AudioDiagnostics {
+        AudioDiagnostics {
+            buffered_percent: self
+                .ring
+                .try_lock()
+                .ok()
+                .map(|ring| ring.len() * 100 / ring.capacity()),
+            underruns: self.underruns.load(Ordering::Relaxed),
+            reconnects: self.reconnects.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(super) fn record_reconnect(&self) {
+        self.reconnects.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate.load(Ordering::Acquire)
     }
@@ -344,7 +369,17 @@ impl AudioSink {
     /// Blocks briefly when the ring buffer is full, waking early on `cancel` or session supersession.
     pub fn push_samples_for_session(
         &self,
+        stereo_samples: &[f32],
+        session_id: u64,
+        cancel: &AtomicBool,
+    ) {
+        self.push_at_rate(stereo_samples, self.sample_rate(), session_id, cancel);
+    }
+
+    pub(super) fn push_at_rate(
+        &self,
         mut stereo_samples: &[f32],
+        sample_rate: u32,
         session_id: u64,
         cancel: &AtomicBool,
     ) {
@@ -354,6 +389,9 @@ impl AudioSink {
         {
             if !self.is_device_available() {
                 if let Ok(mut vis) = self.vis_ring.try_lock() {
+                    if self.active_session() != session_id || cancel.load(Ordering::Acquire) {
+                        return;
+                    }
                     vis.push_stereo(stereo_samples);
                 }
                 return;
@@ -361,7 +399,8 @@ impl AudioSink {
 
             let (written, mostly_full) = {
                 if let Ok(mut ring) = self.ring.lock() {
-                    if self.active_session.load(Ordering::Acquire) != session_id {
+                    // Output may have changed while decoding or waiting for space.
+                    if self.active_session() != session_id || self.sample_rate() != sample_rate {
                         return;
                     }
                     let w = ring.push_slice(stereo_samples);
@@ -382,7 +421,7 @@ impl AudioSink {
 
 pub struct AudioOutput {
     sink: Arc<AudioSink>,
-    stream: Option<Stream>,
+    stream: Option<(Stream, Device)>,
     stream_id: Arc<AtomicU64>,
 }
 
@@ -426,6 +465,8 @@ impl AudioOutput {
                 device_available: Arc::new(AtomicBool::new(false)),
                 stream_error: Arc::new(AtomicBool::new(false)),
                 callback_ticks: Arc::new(AtomicU64::new(0)),
+                underruns: Arc::new(AtomicU64::new(0)),
+                reconnects: Arc::new(AtomicU64::new(0)),
                 audio_generation: Arc::new(AtomicU64::new(0)),
                 eq_bands_bits: Arc::new(std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits()))),
                 eq_loudness: Arc::new(AtomicBool::new(false)),
@@ -437,14 +478,50 @@ impl AudioOutput {
         }
     }
 
+    /// A healthy stream can keep playing on the old endpoint indefinitely.
+    /// Compare the native IDs even when both devices have the same display name.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn default_device_changed(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        use cpal::platform::DeviceInner::CoreAudio as Native;
+        #[cfg(windows)]
+        use cpal::platform::DeviceInner::Wasapi as Native;
+
+        let Some((_, active)) = &self.stream else {
+            return false;
+        };
+        // Keep working audio during a transient gap in device enumeration.
+        let Some(default) = cpal::default_host().default_output_device() else {
+            return false;
+        };
+        matches!((active.as_inner(), default.as_inner()), (Native(a), Native(b)) if a != b)
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub(super) fn default_device_changed(&self) -> bool {
+        false
+    }
+
     /// Drop any existing CPAL stream and reopen the current default output device.
     pub fn reopen(&mut self) -> Result<(), String> {
+        self.reopen_on(default_output_device())
+    }
+
+    fn reopen_on(&mut self, device: Result<Device, String>) -> Result<(), String> {
         let next_id = self.stream_id.fetch_add(1, Ordering::SeqCst) + 1;
         // Drop the old stream first so the previous backend thread exits before opening the new device.
         self.stream = None;
         self.sink.stream_error.store(false, Ordering::SeqCst);
 
-        match Self::build_and_start_stream(&self.sink, Arc::clone(&self.stream_id), next_id) {
+        match device.and_then(|device| {
+            let stream = Self::build_and_start_stream(
+                &device,
+                &self.sink,
+                Arc::clone(&self.stream_id),
+                next_id,
+            )?;
+            Ok((stream, device))
+        }) {
             Ok(stream) => {
                 self.stream = Some(stream);
                 self.sink.device_available.store(true, Ordering::Release);
@@ -460,11 +537,12 @@ impl AudioOutput {
     }
 
     fn build_and_start_stream(
-        sink: &AudioSink,
+        device: &Device,
+        sink: &Arc<AudioSink>,
         stream_id_ref: Arc<AtomicU64>,
         my_stream_id: u64,
     ) -> Result<Stream, String> {
-        let (device, chosen) = select_best_output_config()?;
+        let chosen = select_best_output_config(device)?;
         let device_name = device
             .name()
             .unwrap_or_else(|_| "Default Output Device".to_string());
@@ -482,11 +560,11 @@ impl AudioOutput {
 
         if let Ok(mut ring) = sink.ring.lock() {
             ring.reset_for_sample_rate(sample_rate);
+            sink.sample_rate.store(sample_rate, Ordering::Release);
         }
         if let Ok(mut vis) = sink.vis_ring.lock() {
             vis.clear();
         }
-        sink.sample_rate.store(sample_rate, Ordering::Release);
         if let Ok(mut label) = sink.output_format_label.lock() {
             *label = output_format_label;
         }
@@ -494,15 +572,8 @@ impl AudioOutput {
             *name = device_name;
         }
 
-        let ring_cb = Arc::clone(&sink.ring);
-        let vis_cb = Arc::clone(&sink.vis_ring);
-        let muted_cb = Arc::clone(&sink.muted);
-        let paused_cb = Arc::clone(&sink.paused);
-        let ticks_cb = Arc::clone(&sink.callback_ticks);
         sink.prepare_eq();
-        let eq_cb = Arc::clone(&sink.prepared_eq);
-        let eq_gen_cb = Arc::clone(&sink.eq_generation);
-
+        let callback_sink = Arc::clone(sink);
         let err_flag = Arc::clone(&sink.stream_error);
         let err_fn = move |_err| {
             if stream_id_ref.load(Ordering::Acquire) == my_stream_id {
@@ -511,6 +582,9 @@ impl AudioOutput {
         };
 
         let mut cb_state = CallbackState::new(sample_rate);
+        if sink.is_muted() || sink.is_paused() {
+            cb_state.mute_gain = 0.0;
+        }
 
         let stream = match sample_format {
             SampleFormat::F32 => device.build_output_stream(
@@ -519,13 +593,7 @@ impl AudioOutput {
                     fill_audio_callback(
                         data,
                         channels as usize,
-                        &ring_cb,
-                        &vis_cb,
-                        &muted_cb,
-                        &paused_cb,
-                        &ticks_cb,
-                        &eq_cb,
-                        &eq_gen_cb,
+                        &callback_sink,
                         &mut cb_state,
                         |s, _| s,
                     );
@@ -539,13 +607,7 @@ impl AudioOutput {
                     fill_audio_callback(
                         data,
                         channels as usize,
-                        &ring_cb,
-                        &vis_cb,
-                        &muted_cb,
-                        &paused_cb,
-                        &ticks_cb,
-                        &eq_cb,
-                        &eq_gen_cb,
+                        &callback_sink,
                         &mut cb_state,
                         |s, _| s as f64,
                     );
@@ -559,13 +621,7 @@ impl AudioOutput {
                     fill_audio_callback(
                         data,
                         channels as usize,
-                        &ring_cb,
-                        &vis_cb,
-                        &muted_cb,
-                        &paused_cb,
-                        &ticks_cb,
-                        &eq_cb,
-                        &eq_gen_cb,
+                        &callback_sink,
                         &mut cb_state,
                         |s, _| (s.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32,
                     );
@@ -579,13 +635,7 @@ impl AudioOutput {
                     fill_audio_callback(
                         data,
                         channels as usize,
-                        &ring_cb,
-                        &vis_cb,
-                        &muted_cb,
-                        &paused_cb,
-                        &ticks_cb,
-                        &eq_cb,
-                        &eq_gen_cb,
+                        &callback_sink,
                         &mut cb_state,
                         |s, rng| {
                             // Lightweight TPDF dither (+/- 1 LSB) for 16-bit PCM transparency
@@ -604,13 +654,7 @@ impl AudioOutput {
                     fill_audio_callback(
                         data,
                         channels as usize,
-                        &ring_cb,
-                        &vis_cb,
-                        &muted_cb,
-                        &paused_cb,
-                        &ticks_cb,
-                        &eq_cb,
-                        &eq_gen_cb,
+                        &callback_sink,
                         &mut cb_state,
                         |s, _| ((s.clamp(-1.0, 1.0) as f64 * 0.5 + 0.5) * u32::MAX as f64) as u32,
                     );
@@ -624,13 +668,7 @@ impl AudioOutput {
                     fill_audio_callback(
                         data,
                         channels as usize,
-                        &ring_cb,
-                        &vis_cb,
-                        &muted_cb,
-                        &paused_cb,
-                        &ticks_cb,
-                        &eq_cb,
-                        &eq_gen_cb,
+                        &callback_sink,
                         &mut cb_state,
                         |s, rng| {
                             let dither = rng.tpdf_lsb() / 32768.0;
@@ -656,115 +694,12 @@ impl AudioOutput {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecoveryAction {
-    None,
-    ReopenAudio,
-    SystemWakeRecover,
-}
-
-/// Tracks audio callback liveness and wall-clock jumps to detect OS sleep/hibernation
-/// or invalidated audio devices (e.g. WASAPI `AUDCLNT_E_DEVICE_INVALIDATED`).
-pub struct OutputWatchdog {
-    last_cb_ticks: u64,
-    stalled_polls: u32,
-    had_audio_device: bool,
-    retry_cooldown_polls: u32,
-    retry_backoff_polls: u32,
-    last_wall_time: SystemTime,
-}
-
-impl OutputWatchdog {
-    const STALL_THRESHOLD_POLLS: u32 = 6;
-    const WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(10);
-    const INITIAL_RETRY_POLLS: u32 = 4;
-    const MAX_RETRY_POLLS: u32 = 12;
-
-    pub fn new(now_wall: SystemTime, device_available: bool, initial_cb_ticks: u64) -> Self {
-        Self {
-            last_cb_ticks: initial_cb_ticks,
-            stalled_polls: 0,
-            had_audio_device: device_available,
-            retry_cooldown_polls: 0,
-            retry_backoff_polls: Self::INITIAL_RETRY_POLLS,
-            last_wall_time: now_wall,
-        }
-    }
-
-    pub fn poll(
-        &mut self,
-        now_wall: SystemTime,
-        device_available: bool,
-        stream_error: bool,
-        cb_ticks: u64,
-        playback_active: bool,
-    ) -> RecoveryAction {
-        let wake_jump = now_wall
-            .duration_since(self.last_wall_time)
-            .map(|d| d >= Self::WAKE_JUMP_THRESHOLD)
-            .unwrap_or(false);
-        self.last_wall_time = now_wall;
-
-        if wake_jump {
-            self.stalled_polls = 0;
-            self.retry_cooldown_polls = 0;
-            self.retry_backoff_polls = Self::INITIAL_RETRY_POLLS;
-            return RecoveryAction::SystemWakeRecover;
-        }
-
-        if device_available {
-            self.had_audio_device = true;
-            self.retry_cooldown_polls = 0;
-            self.retry_backoff_polls = Self::INITIAL_RETRY_POLLS;
-
-            if stream_error {
-                self.stalled_polls = 0;
-                self.last_cb_ticks = cb_ticks;
-                return RecoveryAction::ReopenAudio;
-            }
-
-            if cb_ticks != self.last_cb_ticks {
-                self.last_cb_ticks = cb_ticks;
-                self.stalled_polls = 0;
-                return RecoveryAction::None;
-            }
-
-            self.stalled_polls += 1;
-            if self.stalled_polls >= Self::STALL_THRESHOLD_POLLS {
-                self.stalled_polls = 0;
-                return RecoveryAction::ReopenAudio;
-            }
-            RecoveryAction::None
-        } else {
-            if !self.had_audio_device && !playback_active {
-                return RecoveryAction::None;
-            }
-            if self.retry_cooldown_polls > 0 {
-                self.retry_cooldown_polls -= 1;
-                return RecoveryAction::None;
-            }
-            self.retry_cooldown_polls = self.retry_backoff_polls;
-            self.retry_backoff_polls = (self.retry_backoff_polls * 2).min(Self::MAX_RETRY_POLLS);
-            RecoveryAction::ReopenAudio
-        }
-    }
-
-    pub fn record_reopen_result(&mut self, ok: bool, cb_ticks: u64) {
-        self.last_cb_ticks = cb_ticks;
-        self.stalled_polls = 0;
-        if ok {
-            self.had_audio_device = true;
-            self.retry_cooldown_polls = 0;
-            self.retry_backoff_polls = Self::INITIAL_RETRY_POLLS;
-        } else {
-            self.retry_cooldown_polls = self.retry_backoff_polls;
-            self.retry_backoff_polls = (self.retry_backoff_polls * 2).min(Self::MAX_RETRY_POLLS);
-        }
-    }
-}
+mod watchdog;
+pub use watchdog::{OutputWatchdog, RecoveryAction};
 
 pub fn inspect_default_audio_output() -> Result<AudioDeviceInfo, String> {
-    let (device, chosen) = select_best_output_config()?;
+    let device = default_output_device()?;
+    let chosen = select_best_output_config(&device)?;
     let device_name = device
         .name()
         .unwrap_or_else(|_| "Default Output Device".to_string());
@@ -787,12 +722,13 @@ pub fn inspect_default_audio_output() -> Result<AudioDeviceInfo, String> {
     })
 }
 
-fn select_best_output_config() -> Result<(Device, SupportedStreamConfig), String> {
-    let host = cpal::default_host();
-    let device = host
+fn default_output_device() -> Result<Device, String> {
+    cpal::default_host()
         .default_output_device()
-        .ok_or_else(|| "No default audio output device found".to_string())?;
+        .ok_or_else(|| "No default audio output device found".to_string())
+}
 
+fn select_best_output_config(device: &Device) -> Result<SupportedStreamConfig, String> {
     let default_cfg = device
         .default_output_config()
         .map_err(|e| format!("Failed to get default output config: {e}"))?;
@@ -821,7 +757,7 @@ fn select_best_output_config() -> Result<(Device, SupportedStreamConfig), String
         _ => default_cfg,
     };
 
-    Ok((device, chosen))
+    Ok(chosen)
 }
 
 fn format_rank(fmt: SampleFormat) -> u8 {
@@ -935,8 +871,7 @@ impl Xorshift32 {
 struct CallbackState {
     mute_gain: f32,
     mute_coeff: f32,
-    last_l: f32,
-    last_r: f32,
+    input: InputFade,
     rng: Xorshift32,
     eq: GraphicEq,
     incoming: Option<GraphicEq>,
@@ -1022,8 +957,7 @@ impl CallbackState {
         Self {
             mute_gain: 1.0,
             mute_coeff,
-            last_l: 0.0,
-            last_r: 0.0,
+            input: InputFade::default(),
             rng: Xorshift32(0x1357_9BDF),
             eq: GraphicEq::new(sample_rate),
             incoming: None,
@@ -1036,425 +970,140 @@ impl CallbackState {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+// Keep the fade entirely upstream of EQ, volume and limiting. Both ramps
+// survive arbitrary splits between callbacks and scratch buffer boundaries.
+#[derive(Default)]
+struct InputFade {
+    last: [f32; 2],
+    start: [f32; 2],
+    missing: bool,
+    remaining: usize,
+}
+
+impl InputFade {
+    const LENGTH: usize = 64;
+
+    fn apply(&mut self, frames: &mut [[f32; 2]], missing: bool) {
+        if frames.is_empty() {
+            return;
+        }
+        if missing != self.missing {
+            self.start = self.last;
+            self.remaining = Self::LENGTH;
+            self.missing = missing;
+        }
+        let count = frames.len().min(self.remaining);
+        let (ramp, tail) = frames.split_at_mut(count);
+        for pair in ramp {
+            self.remaining -= 1;
+            let old = self.remaining as f32 / Self::LENGTH as f32;
+            for (sample, start) in pair.iter_mut().zip(self.start) {
+                let target = if missing { 0.0 } else { *sample };
+                *sample = start * old + target * (1. - old);
+            }
+        }
+        if missing {
+            tail.fill([0.; 2]);
+        }
+        self.last = frames[frames.len() - 1];
+    }
+}
+
 fn fill_audio_callback<T: Copy>(
     out: &mut [T],
     device_channels: usize,
-    ring_mutex: &Mutex<AudioRing>,
-    vis_mutex: &Mutex<VisRing>,
-    muted: &AtomicBool,
-    paused: &AtomicBool,
-    callback_ticks: &AtomicU64,
-    prepared_eq: &Mutex<GraphicEq>,
-    eq_generation: &AtomicU64,
+    sink: &AudioSink,
     state: &mut CallbackState,
     convert: fn(f32, &mut Xorshift32) -> T,
 ) {
-    callback_ticks.fetch_add(1, Ordering::Relaxed);
+    sink.callback_ticks.fetch_add(1, Ordering::Relaxed);
     let ch = device_channels.max(1);
-    let frames = out.len() / ch;
-    if frames == 0 {
-        return;
-    }
+    let is_paused = sink.is_paused();
+    let target_gain = if is_paused || sink.is_muted() { 0. } else { 1. };
+    let mut scratch = [0.0_f32; 4096];
+    let mut underrun = false;
 
-    // Stack-allocated scratch buffer for typical callback sizes (up to 2048 stereo frames),
-    // avoiding heap allocations inside the real-time audio callback.
-    let stereo_needed = frames * 2;
-    let mut stack_buf = [0.0_f32; 4096];
-    let mut heap_buf;
-    let stereo_buf: &mut [f32] = if stereo_needed <= stack_buf.len() {
-        &mut stack_buf[..stereo_needed]
-    } else {
-        heap_buf = vec![0.0_f32; stereo_needed];
-        &mut heap_buf[..]
-    };
-
-    let is_paused = paused.load(Ordering::Relaxed);
-    let read_samples = if is_paused {
-        0
-    } else if let Ok(mut ring) = ring_mutex.try_lock() {
-        ring.pop_slice(stereo_buf)
-    } else {
-        0
-    };
-
-    // Smoothly fade out any underrun / pause transition over up to 64 frames to avoid clicks
-    if read_samples < stereo_needed {
-        let valid_frames = read_samples / 2;
-        let (fade_start_l, fade_start_r) = if valid_frames > 0 {
-            (
-                stereo_buf[(valid_frames - 1) * 2],
-                stereo_buf[(valid_frames - 1) * 2 + 1],
-            )
+    for out in out.chunks_mut(ch * (scratch.len() / 2)) {
+        let frames = out.len() / ch;
+        let stereo_needed = frames * 2;
+        let stereo_buf = &mut scratch[..stereo_needed];
+        let read = if is_paused {
+            0
+        } else if let Ok(mut ring) = sink.ring.try_lock() {
+            let n = ring.pop_slice(stereo_buf);
+            underrun |= ring.primed && n < stereo_needed;
+            n
         } else {
-            (state.last_l, state.last_r)
+            0
         };
 
-        let missing_frames = frames - valid_frames;
-        let fade_len = missing_frames.min(64);
-        for f in 0..fade_len {
-            let t = 1.0 - ((f + 1) as f32 / fade_len as f32);
-            let idx = (valid_frames + f) * 2;
-            stereo_buf[idx] = fade_start_l * t;
-            stereo_buf[idx + 1] = fade_start_r * t;
-        }
-        if valid_frames + fade_len < frames {
-            stereo_buf[(valid_frames + fade_len) * 2..].fill(0.0);
-        }
-    }
+        let (valid, missing) = stereo_buf.as_chunks_mut::<2>().0.split_at_mut(read / 2);
+        state.input.apply(valid, false);
+        state.input.apply(missing, true);
+        state.process_eq(stereo_buf, &sink.prepared_eq, &sink.eq_generation);
 
-    state.process_eq(stereo_buf, prepared_eq, eq_generation);
-
-    let target_gain = if is_paused || muted.load(Ordering::Relaxed) {
-        0.0
-    } else {
-        1.0_f32
-    };
-
-    // Apply click-free smoothed gain, peak limiting, & transparent soft limiting
-    if (state.mute_gain - target_gain).abs() < 1e-5 && (target_gain - 1.0).abs() < 1e-5 {
-        state.mute_gain = 1.0;
-        for f in 0..frames {
-            let idx = f * 2;
-            let (l, r) = state
-                .limiter
-                .process_frame(stereo_buf[idx], stereo_buf[idx + 1]);
-            stereo_buf[idx] = soft_limit(l);
-            stereo_buf[idx + 1] = soft_limit(r);
-        }
-    } else {
-        for f in 0..frames {
-            state.mute_gain += (target_gain - state.mute_gain) * state.mute_coeff;
-            let idx = f * 2;
-            let (l, r) = state.limiter.process_frame(
-                stereo_buf[idx] * state.mute_gain,
-                stereo_buf[idx + 1] * state.mute_gain,
-            );
-            stereo_buf[idx] = soft_limit(l);
-            stereo_buf[idx + 1] = soft_limit(r);
-        }
-        if (state.mute_gain - target_gain).abs() < 1e-5 {
-            state.mute_gain = target_gain;
-        }
-    }
-
-    state.last_l = stereo_buf[stereo_needed - 2];
-    state.last_r = stereo_buf[stereo_needed - 1];
-
-    if let Ok(mut vis) = vis_mutex.try_lock() {
-        vis.push_stereo(stereo_buf);
-    }
-
-    match ch {
-        1 => {
-            for i in 0..frames {
-                let mono = 0.5 * (stereo_buf[i * 2] + stereo_buf[i * 2 + 1]);
-                out[i] = convert(mono, &mut state.rng);
+        // Apply click-free smoothed gain, peak limiting, & transparent soft limiting
+        if (state.mute_gain - target_gain).abs() < 1e-5 && (target_gain - 1.0).abs() < 1e-5 {
+            state.mute_gain = 1.0;
+            for f in 0..frames {
+                let idx = f * 2;
+                let (l, r) = state
+                    .limiter
+                    .process_frame(stereo_buf[idx], stereo_buf[idx + 1]);
+                stereo_buf[idx] = soft_limit(l);
+                stereo_buf[idx + 1] = soft_limit(r);
+            }
+        } else {
+            for f in 0..frames {
+                state.mute_gain += (target_gain - state.mute_gain) * state.mute_coeff;
+                let idx = f * 2;
+                let (l, r) = state.limiter.process_frame(
+                    stereo_buf[idx] * state.mute_gain,
+                    stereo_buf[idx + 1] * state.mute_gain,
+                );
+                stereo_buf[idx] = soft_limit(l);
+                stereo_buf[idx + 1] = soft_limit(r);
+            }
+            if (state.mute_gain - target_gain).abs() < 1e-5 {
+                state.mute_gain = target_gain;
             }
         }
-        2 => {
-            for i in 0..stereo_needed {
-                out[i] = convert(stereo_buf[i], &mut state.rng);
-            }
+
+        if let Ok(mut vis) = sink.vis_ring.try_lock() {
+            vis.push_stereo(stereo_buf);
         }
-        _ => {
-            for i in 0..frames {
-                let l = stereo_buf[i * 2];
-                let r = stereo_buf[i * 2 + 1];
-                let base = i * ch;
-                out[base] = convert(l, &mut state.rng);
-                out[base + 1] = convert(r, &mut state.rng);
-                let zero = convert(0.0, &mut state.rng);
-                for c in 2..ch {
-                    out[base + c] = zero;
+
+        match ch {
+            1 => {
+                for i in 0..frames {
+                    let mono = 0.5 * (stereo_buf[i * 2] + stereo_buf[i * 2 + 1]);
+                    out[i] = convert(mono, &mut state.rng);
+                }
+            }
+            2 => {
+                for i in 0..stereo_needed {
+                    out[i] = convert(stereo_buf[i], &mut state.rng);
+                }
+            }
+            _ => {
+                for i in 0..frames {
+                    let l = stereo_buf[i * 2];
+                    let r = stereo_buf[i * 2 + 1];
+                    let base = i * ch;
+                    out[base] = convert(l, &mut state.rng);
+                    out[base + 1] = convert(r, &mut state.rng);
+                    let zero = convert(0.0, &mut state.rng);
+                    for c in 2..ch {
+                        out[base + c] = zero;
+                    }
                 }
             }
         }
+    }
+    if underrun {
+        sink.underruns.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn eq_changes_crossfade_and_coalesce_without_blocking() {
-        let mut state = CallbackState::new(48000);
-        let prepared = Mutex::new(GraphicEq::new(48000));
-        let generation = AtomicU64::new(1);
-        let mut last = 0.25_f32;
-        let mut render = |state: &mut CallbackState, frames: usize| {
-            let mut input = vec![0.25; frames * 2];
-            state.process_eq(&mut input, &prepared, &generation);
-            for pair in input.as_chunks::<2>().0 {
-                assert_eq!(pair[0], pair[1]);
-                assert!((pair[0] - last).abs() < 0.003);
-                last = pair[0];
-            }
-        };
-        render(&mut state, 128);
-        for i in 0..10 {
-            let mut guard = prepared.lock().unwrap();
-            *guard = GraphicEq::prepared(
-                48000,
-                if i % 2 == 0 { [12.; 7] } else { [0.; 7] },
-                i % 2 == 0,
-                0.5,
-            );
-            generation.fetch_add(1, Ordering::Release);
-            render(&mut state, 64);
-            drop(guard);
-            render(&mut state, 257);
-        }
-        render(&mut state, 960);
-        render(&mut state, 1024);
-        assert!(state.incoming.is_none() && state.eq.is_bypass());
-        assert_eq!(state.eq_generation, 11);
-        assert_eq!(last, 0.25 * perceptual_gain(0.5));
-    }
-
-    #[test]
-    fn volume_steps_keep_filter_history_and_full_eq_gain() {
-        let sink = AudioOutput::headless_fallback().sink();
-        let rate = sink.sample_rate();
-        let mut state = CallbackState::new(rate);
-        let bands = [0., 0., 0., 12., 0., 0., 0.];
-        sink.set_eq(bands, false);
-        let mut reference = GraphicEq::prepared(rate, bands, false, 1.);
-        let mut phase = 0.;
-        let mut previous = 0.;
-        let mut peak = 0_f32;
-        for volume in [0.2, 1., 0.2, 1., 0.] {
-            sink.set_volume(volume);
-            let target = f64::from(perceptual_gain(volume));
-            let duration = rate as usize / 50;
-            let mut input = vec![0.; duration * 4];
-            for pair in input.as_chunks_mut::<2>().0 {
-                pair.fill(f64::sin(phase) as f32);
-                phase += std::f64::consts::TAU * 1000. / rate as f64;
-            }
-            let mut actual = input.clone();
-            for chunk in actual.chunks_mut(254) {
-                state.process_eq(chunk, &sink.prepared_eq, &sink.eq_generation);
-                assert!(state.incoming.is_none());
-            }
-            for (i, pair) in input.as_chunks::<2>().0.iter().enumerate() {
-                let (filtered, _) = reference.frame(pair[0], pair[1]);
-                let t = ((i + 1) as f64 / duration as f64).min(1.);
-                let gain = if previous == 0. {
-                    target
-                } else {
-                    previous + (target - previous) * t * t * (3. - 2. * t)
-                };
-                assert!((actual[2 * i] as f64 - filtered * gain).abs() < 1e-6);
-                peak = peak.max(actual[2 * i].abs());
-            }
-            previous = target;
-        }
-        eprintln!("Pre-limiter peak {peak:.6}");
-        assert!((3.97..3.99).contains(&peak));
-    }
-
-    #[test]
-    fn eq_and_volume_are_adopted_together() {
-        let mut state = CallbackState::new(48000);
-        let prepared = Mutex::new(GraphicEq::prepared(48000, [0.; 7], false, 0.2));
-        let generation = AtomicU64::new(1);
-        let mut block = [1.; 128];
-        state.process_eq(&mut block, &prepared, &generation);
-        let mut guard = prepared.lock().unwrap();
-        *guard = GraphicEq::prepared(48000, [12.; 7], true, 1.);
-        generation.fetch_add(1, Ordering::Release);
-        block.fill(1.);
-        state.process_eq(&mut block, &prepared, &generation);
-        assert!(block.iter().all(|&x| x == perceptual_gain(0.2)));
-        drop(guard);
-        block.fill(1.);
-        state.process_eq(&mut block, &prepared, &generation);
-        assert!(state.incoming.is_some());
-        *prepared.lock().unwrap() = GraphicEq::prepared(48000, [0.; 7], false, 0.);
-        generation.fetch_add(1, Ordering::Release);
-        state.process_eq(&mut [1.; 1792], &prepared, &generation);
-        assert_eq!(state.eq_generation, 2);
-        let mut tail = [1.; 2048];
-        state.process_eq(&mut tail, &prepared, &generation);
-        assert_eq!(state.eq_generation, 3);
-        assert!(tail[1920..].iter().all(|&x| x == 0.));
-    }
-
-    fn render(sink: &AudioSink, state: &mut CallbackState, out: &mut [f32]) {
-        fill_audio_callback(
-            out,
-            2,
-            &sink.ring,
-            &sink.vis_ring,
-            &sink.muted,
-            &sink.paused,
-            &sink.callback_ticks,
-            &sink.prepared_eq,
-            &sink.eq_generation,
-            state,
-            |x, _| x,
-        );
-    }
-
-    #[test]
-    fn bass_boost_preserves_midrange_until_actual_peaks_trigger_limiting() {
-        let sink = AudioOutput::headless_fallback().sink();
-        let rate = sink.sample_rate() as usize;
-        let mut state = CallbackState::new(rate as u32);
-        let mut block = vec![0.; rate * 2];
-        for (boost, loudness, amplitude) in [
-            (0., false, 0.1),
-            (0., true, 0.1),
-            (12., false, 0.1),
-            (12., true, 0.1),
-            (12., true, 0.8),
-        ] {
-            sink.set_eq([boost, 0., 0., 0., 0., 0., 0.], loudness);
-            for (i, pair) in block.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                let phase = std::f64::consts::TAU * i as f64 / rate as f64;
-                pair[0] = amplitude * (63. * phase).sin() as f32;
-                pair[1] = 0.1 * (1000. * phase).sin() as f32;
-            }
-            assert_eq!(sink.ring.lock().unwrap().push_slice(&block), block.len());
-            for chunk in block.chunks_mut(512) {
-                render(&sink, &mut state, chunk);
-            }
-            if amplitude > 0.1 {
-                assert!(state.limiter.gain < 1.);
-                assert!(block.iter().all(|v| v.abs() <= 0.94001));
-                continue;
-            }
-            assert_eq!(state.limiter.gain, 1.);
-            let db = |channel: usize| {
-                let power = block[rate + channel..]
-                    .iter()
-                    .step_by(2)
-                    .map(|&x| f64::from(x).powi(2))
-                    .sum::<f64>();
-                10. * (power * 4. / rate as f64 / 0.01).log10()
-            };
-            eprintln!(
-                "Bass {boost}, Loudness {loudness}: 63 Hz {:.3} dB, 1 kHz {:.3} dB",
-                db(0),
-                db(1)
-            );
-            assert!(db(1).abs() < 0.05);
-            if boost > 0. {
-                assert!(db(0) > 9.);
-            } else if loudness {
-                assert!((8.7..9.1).contains(&db(0)));
-            } else {
-                assert!(db(0).abs() < 0.01);
-            }
-        }
-    }
-
-    #[test]
-    fn loudness_on_hot_mix_after_limiting() {
-        let sink = AudioOutput::headless_fallback().sink();
-        let rate = sink.sample_rate() as usize;
-        let mut state = CallbackState::new(rate as u32);
-        let mut baseline = [0.; 3];
-        let frequencies = [125., 1000., 6000.];
-        for enabled in [false, true] {
-            sink.set_eq([0.; 7], enabled);
-            let mut block = vec![0.; rate * 2];
-            for (i, pair) in block.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                let phase = std::f64::consts::TAU * i as f64 / rate as f64;
-                let sample = 0.45 * (125. * phase).cos()
-                    + 0.35 * (1000. * phase).cos()
-                    + 0.13 * (6000. * phase).cos();
-                pair.fill(sample as f32);
-            }
-            assert_eq!(sink.ring.lock().unwrap().push_slice(&block), block.len());
-            for chunk in block.chunks_mut(512) {
-                render(&sink, &mut state, chunk);
-            }
-            assert!(block.iter().all(|v| v.abs() <= 0.94001));
-            let levels = frequencies.map(|freq| {
-                let mut c = 0.;
-                let mut s = 0.;
-                for (i, pair) in block[rate * 4 / 5..].as_chunks::<2>().0.iter().enumerate() {
-                    let phase = std::f64::consts::TAU * freq * i as f64 / rate as f64;
-                    c += f64::from(pair[0]) * phase.cos();
-                    s += f64::from(pair[0]) * phase.sin();
-                }
-                20. * c.hypot(s).log10()
-            });
-            if enabled {
-                let [bass, mid, high] = std::array::from_fn(|i| levels[i] - baseline[i]);
-                eprintln!("After limiter: 125 Hz {bass:.2}, 1 kHz {mid:.2}, 6 kHz {high:.2} dB");
-                assert!(state.limiter.gain < 1.);
-                assert!(bass - mid > 7. && high - mid > 4.);
-            } else {
-                baseline = levels;
-            }
-        }
-    }
-
-    #[test]
-    fn callback_two_tone_intermodulation() {
-        for (amplitude_in, limited) in [(0.03, false), (0.45, true)] {
-            let sink = AudioOutput::headless_fallback().sink();
-            let rate = sink.sample_rate() as usize;
-            let mut state = CallbackState::new(rate as u32);
-            sink.set_eq([12.; 7], true);
-            let mut signal = vec![0.; rate];
-            for (i, pair) in signal.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                let w = std::f64::consts::TAU * i as f64 / rate as f64;
-                pair.fill((amplitude_in * ((1000. * w).sin() + (1300. * w).sin())) as f32);
-            }
-            assert_eq!(sink.ring.lock().unwrap().push_slice(&signal), signal.len());
-            for block in signal.chunks_mut(512) {
-                render(&sink, &mut state, block);
-            }
-            assert_eq!(state.limiter.gain < 1., limited);
-            assert!(signal.iter().all(|v| v.abs() <= 0.94001));
-            let tail = &signal[rate / 5..];
-            let amplitude = |freq: f64| {
-                let (mut c, mut s) = (0., 0.);
-                for (i, pair) in tail.as_chunks::<2>().0.iter().enumerate() {
-                    let w = std::f64::consts::TAU * freq * i as f64 / rate as f64;
-                    c += pair[0] as f64 * w.cos();
-                    s += pair[0] as f64 * w.sin();
-                }
-                c.hypot(s) * 4. / tail.len() as f64
-            };
-            let fundamental = amplitude(1000.).min(amplitude(1300.));
-            assert!(fundamental > 0.1);
-            for freq in [300., 700., 1600., 2300.] {
-                let db = 20. * (amplitude(freq) / fundamental).log10();
-                eprintln!("limited={limited}, {freq} Hz {db:.1} dBc");
-                assert!(db < -80.);
-            }
-        }
-    }
-    #[test]
-    fn callback_timing_during_crossfades() {
-        let sink = AudioOutput::headless_fallback().sink();
-        let rate = sink.sample_rate();
-        let mut state = CallbackState::new(rate);
-        let mut block = [0.1; 512];
-        let mut times = Vec::new();
-        sink.ring.lock().unwrap().push_slice(&[0.1; 16384]);
-        for i in 0..512 {
-            if i % 4 == 0 {
-                sink.set_eq([if i % 8 == 0 { 12. } else { -12. }; 7], true);
-            }
-            sink.ring.lock().unwrap().push_slice(&[0.1; 512]);
-            let start = std::time::Instant::now();
-            render(&sink, &mut state, &mut block);
-            times.push(start.elapsed());
-            std::hint::black_box(&block);
-        }
-        times.sort_unstable();
-        // Report timing without making CI depend on scheduler jitter.
-        eprintln!(
-            "256 frames at {rate} Hz, median {:?}, p99 {:?}, max {:?}",
-            times[256], times[506], times[511]
-        );
-        assert_eq!(sink.callback_ticks.load(Ordering::Relaxed), 512);
-    }
-}
+mod tests;

@@ -180,3 +180,85 @@ fn test_resolve_default_stations_path() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn failed_writes_leave_every_mutation_uncommitted() {
+    let path = unique_temp_file("blocked");
+    let mut store = StationStore::load_or_create(path.clone()).unwrap();
+    let before = fs::read(&path).unwrap();
+    let stations = store.stations.clone();
+    store.path = path.join("invalid-child");
+    let mut changed = stations[0].clone();
+    changed.name = "Changed".into();
+    assert!(store.add_station(changed.clone()).is_err());
+    assert!(store.update_station(0, changed).is_err());
+    assert!(store.toggle_favorite(0).is_err());
+    assert!(store.remove_station(0).is_err());
+    assert!(store
+        .update_settings(AppSettings {
+            muted: true,
+            ..Default::default()
+        })
+        .is_err());
+    assert_eq!(stations, store.stations);
+    assert_eq!(AppSettings::default(), store.settings);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn failed_replacement_cleans_up_only_its_temp_file() {
+    let dir = unique_temp_file("rename");
+    let mut store = StationStore::load_or_create(dir.join("stations.json")).unwrap();
+    let before = fs::read(&store.path).unwrap();
+    let original = store.stations.clone();
+    let blocked = dir.join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    store.path = blocked.clone();
+    assert!(store.remove_station(0).is_err());
+    assert_eq!(store.stations, original);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    fs::remove_dir(blocked).unwrap();
+    store.path = dir.join("stations.json");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // A lock that permits direct overwrites but denies replacement.
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&store.path)
+            .unwrap();
+        assert!(store.remove_station(0).is_err());
+        assert_eq!(store.stations, original);
+    }
+    assert_eq!(fs::read(&store.path).unwrap(), before);
+    fs::remove_file(store.path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn racing_saves_publish_only_whole_snapshots() {
+    let dir = unique_temp_file("race");
+    let path = dir.join("stations.json");
+    let a = StationStore::load_or_create(path.clone()).unwrap();
+    let mut b = StationStore::load_or_create(path.clone()).unwrap();
+    b.stations.truncate(1);
+    b.settings.muted = true;
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for store in [&a, &b] {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                store.save().unwrap();
+            });
+        }
+    });
+    let result = StationStore::load_or_create(path.clone()).unwrap();
+    assert!([a, b]
+        .iter()
+        .any(|store| store.stations == result.stations && store.settings == result.settings));
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
