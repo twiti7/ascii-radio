@@ -300,6 +300,9 @@ fn test_sink(rate: u32) -> Arc<AudioSink> {
     let sink = AudioOutput::headless_fallback().sink();
     sink.sample_rate.store(rate, Ordering::Relaxed);
     *sink.ring.lock().unwrap() = AudioRing::new(65536, 2);
+    // Mirror device setup before measuring the first callback. On macOS the
+    // first lock can allocate the mutex's native storage.
+    sink.vis_ring.lock().unwrap().clear();
     sink.prepare_eq();
     sink
 }
