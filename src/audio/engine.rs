@@ -1,7 +1,7 @@
 use crate::audio::eq::EqConfig;
 use crate::audio::hls::{
-    is_fmp4_playlist, resolve_hls_media, run_fmp4_hls_loop, sleep_cancelable,
-    start_continuous_hls_feeder, ContinuousHlsFeed,
+    is_fmp4_playlist, resolve_hls_media, run_fmp4, sleep_cancelable, start_feeder,
+    ContinuousHlsFeed,
 };
 use crate::audio::icy::{open_icy_stream, IcyDemuxReader};
 use crate::audio::output::{AudioOutput, AudioSink, OutputWatchdog, RecoveryAction, VisRing};
@@ -593,12 +593,12 @@ fn play_once(
                 let mut last_br_check = Instant::now();
                 let mut last_bytes = 0_u64;
 
-                run_fmp4_hls_loop(
+                run_fmp4(
                     agent,
                     &media_url,
                     playlist,
                     cancel,
-                    &bytes_counter,
+                    (&bytes_counter, &output.hls),
                     move |title| {
                         send_if_active(
                             &tx_title,
@@ -753,12 +753,13 @@ fn play_once(
                     hint_ext,
                     stop,
                     feeder_handle,
-                } = start_continuous_hls_feeder(
+                } = start_feeder(
                     agent.clone(),
                     media_url,
                     playlist,
                     Arc::clone(cancel),
                     Arc::clone(&bytes_counter),
+                    output.hls.clone(),
                     move |title| {
                         send_if_active(
                             &tx_title,
@@ -783,7 +784,7 @@ fn play_once(
                     &bytes_counter,
                 );
                 stop.store(true, Ordering::Relaxed);
-                let _ = feeder_handle.join();
+                feeder_handle.join().map_err(|_| "HLS feeder panicked")??;
                 res
             }
         }

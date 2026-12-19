@@ -190,6 +190,7 @@ pub struct AudioSink {
     callback_ticks: Arc<AtomicU64>,
     underruns: Arc<AtomicU64>,
     reconnects: Arc<AtomicU64>,
+    pub(super) hls: Arc<super::hls::HlsCounters>,
     audio_generation: Arc<AtomicU64>,
     eq_bands_bits: Arc<[AtomicU32; EQ_BAND_COUNT]>,
     eq_loudness: Arc<AtomicBool>,
@@ -202,6 +203,8 @@ pub struct AudioDiagnostics {
     pub buffered_percent: Option<usize>,
     pub underruns: u64,
     pub reconnects: u64,
+    pub hls_retries: u64,
+    pub hls_skipped: u64,
 }
 
 impl AudioSink {
@@ -214,6 +217,8 @@ impl AudioSink {
                 .map(|ring| ring.len() * 100 / ring.capacity()),
             underruns: self.underruns.load(Ordering::Relaxed),
             reconnects: self.reconnects.load(Ordering::Relaxed),
+            hls_retries: self.hls.retries.load(Ordering::Relaxed),
+            hls_skipped: self.hls.skipped.load(Ordering::Relaxed),
         }
     }
 
@@ -467,6 +472,7 @@ impl AudioOutput {
                 callback_ticks: Arc::new(AtomicU64::new(0)),
                 underruns: Arc::new(AtomicU64::new(0)),
                 reconnects: Arc::new(AtomicU64::new(0)),
+                hls: Arc::default(),
                 audio_generation: Arc::new(AtomicU64::new(0)),
                 eq_bands_bits: Arc::new(std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits()))),
                 eq_loudness: Arc::new(AtomicBool::new(false)),

@@ -1,11 +1,11 @@
 use crate::audio::mpegts::{looks_like_mpegts, MpegTsAudioDemuxer};
-use crate::audio::playlist::resolve_relative_url;
+use crate::audio::playlist::{read_limited, read_playlist, resolve_relative_url, SEGMENT_LIMIT};
 use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct HlsSegmentEntry {
@@ -351,7 +351,7 @@ pub struct ContinuousHlsFeed {
     pub reader: BytePipeReader,
     pub hint_ext: Option<String>,
     pub stop: Arc<AtomicBool>,
-    pub feeder_handle: thread::JoinHandle<()>,
+    pub feeder_handle: thread::JoinHandle<Result<(), String>>,
 }
 
 /// Resolve master -> media playlist and inspect the first available segment to determine
@@ -398,6 +398,150 @@ pub fn is_fmp4_playlist(playlist: &HlsMediaPlaylist) -> bool {
     })
 }
 
+#[derive(Default)]
+pub(super) struct HlsCounters {
+    pub(super) retries: AtomicU64,
+    pub(super) skipped: AtomicU64,
+}
+
+struct Playback<'a> {
+    agent: &'a ureq::Agent,
+    cancel: &'a AtomicBool,
+    stop: &'a AtomicBool,
+    counters: &'a HlsCounters,
+}
+
+fn stall_timeout(target: f32) -> Duration {
+    Duration::from_secs_f32((target * 3.0).clamp(10.0, 120.0))
+}
+
+impl Playback<'_> {
+    fn stopped(&self) -> bool {
+        is_stopped(self.cancel, self.stop)
+    }
+
+    fn fetch(&self, url: &str, live_edge: bool) -> Result<Vec<u8>, String> {
+        let start = Instant::now();
+        let budget = Duration::from_secs(12);
+        let mut delays = [150, 400].into_iter();
+        loop {
+            if self.stopped() {
+                return Err("Playback cancelled".into());
+            }
+            let remaining = budget.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err("HLS segment timed out".into());
+            }
+            match download(
+                self.agent,
+                url,
+                live_edge,
+                remaining.min(Duration::from_secs(5)),
+            ) {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) => {
+                    let Some(delay) = delays.next().filter(|_| e.retry) else {
+                        return Err(e.message);
+                    };
+                    let wait = Duration::from_millis(delay);
+                    if start.elapsed() + wait >= budget {
+                        return Err(e.message);
+                    }
+                    sleep_cancelable_either(wait, self.cancel, self.stop);
+                    if !self.stopped() {
+                        self.counters.retries.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    fn drive(
+        &self,
+        media_url: &str,
+        mut playlist: HlsMediaPlaylist,
+        mut on_title: impl FnMut(String),
+        mut consume: impl FnMut(&HlsSegmentEntry, Vec<u8>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut last_seq = None;
+        let mut last_title = String::new();
+        // Polls and skipped segments do not advance playback.
+        let mut progress = Instant::now();
+        let mut failures = 0;
+        while !self.stopped() {
+            let start = compute_live_edge_start_idx(&playlist, &mut last_seq);
+            let mut downloaded = false;
+            for seg in playlist.segments.iter().skip(start) {
+                if self.stopped() {
+                    return Ok(());
+                }
+                if last_seq.is_some_and(|prev| seg.seq <= prev) {
+                    continue;
+                }
+                let newest = playlist
+                    .segments
+                    .last()
+                    .is_some_and(|last| last.seq == seg.seq);
+                let result = self.fetch(&seg.url, newest && !playlist.end_list);
+                if self.stopped() {
+                    return Ok(());
+                }
+                last_seq = Some(seg.seq);
+                let bytes = match result {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        failures += 1;
+                        self.counters.skipped.fetch_add(1, Ordering::Relaxed);
+                        if failures >= 5 || (playlist.end_list && newest) {
+                            return Err(error);
+                        }
+                        continue;
+                    }
+                };
+                if let Some(title) = &seg.title {
+                    if !title.is_empty() && *title != last_title {
+                        last_title.clone_from(title);
+                        on_title(title.clone());
+                    }
+                }
+                consume(seg, bytes)?;
+                failures = 0;
+                downloaded = true;
+                progress = Instant::now();
+            }
+            if playlist.end_list {
+                break;
+            }
+            let timeout = stall_timeout(playlist.target_duration);
+            if progress.elapsed() >= timeout {
+                return Err("HLS playlist stalled".into());
+            }
+            let factor = if downloaded { 0.45 } else { 0.35 };
+            let mut wait =
+                Duration::from_secs_f32((playlist.target_duration * factor).clamp(0.5, 4.0));
+            for attempt in 1..=5 {
+                sleep_cancelable_either(
+                    wait.min(timeout.saturating_sub(progress.elapsed())),
+                    self.cancel,
+                    self.stop,
+                );
+                if self.stopped() {
+                    return Ok(());
+                }
+                match fetch_playlist(self.agent, media_url) {
+                    Ok((base, txt)) => {
+                        playlist = parse_hls_media_playlist(&txt, &base);
+                        break;
+                    }
+                    Err(e) if attempt == 5 || progress.elapsed() >= timeout => return Err(e),
+                    Err(_) => wait = Duration::from_millis(1200),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Start a background feeder thread for continuous HLS segments (`.aac`, `.mp3`, `.ts`).
 pub fn start_continuous_hls_feeder<F>(
     agent: ureq::Agent,
@@ -405,7 +549,31 @@ pub fn start_continuous_hls_feeder<F>(
     initial_playlist: HlsMediaPlaylist,
     cancel: Arc<AtomicBool>,
     bytes_counter: Arc<AtomicU64>,
-    mut on_title: F,
+    on_title: F,
+) -> ContinuousHlsFeed
+where
+    F: FnMut(String) + Send + 'static,
+{
+    start_feeder(
+        agent,
+        media_url,
+        initial_playlist,
+        cancel,
+        bytes_counter,
+        Arc::default(),
+        on_title,
+    )
+}
+
+/// Start a background feeder thread for continuous HLS segments (`.aac`, `.mp3`, `.ts`).
+pub(super) fn start_feeder<F>(
+    agent: ureq::Agent,
+    media_url: String,
+    initial_playlist: HlsMediaPlaylist,
+    cancel: Arc<AtomicBool>,
+    bytes_counter: Arc<AtomicU64>,
+    counters: Arc<HlsCounters>,
+    on_title: F,
 ) -> ContinuousHlsFeed
 where
     F: FnMut(String) + Send + 'static,
@@ -442,115 +610,38 @@ where
 
     let feeder_handle = thread::spawn(move || {
         let mut ts_demux = MpegTsAudioDemuxer::new();
-        let mut last_seq: Option<u64> = None;
-        let mut first_fetch = true;
-        let mut playlist = initial_playlist;
-        let mut last_title = String::new();
         let mut demux_out = Vec::with_capacity(64 * 1024);
-        let mut consecutive_fetch_errors = 0_u32;
-        let mut consecutive_seg_errors = 0_u32;
-        let mut consecutive_empty_polls = 0_u32;
+        let playback = Playback {
+            agent: &agent,
+            cancel: &cancel,
+            stop: &stop_thread,
+            counters: &counters,
+        };
+        let result = playback.drive(&media_url, initial_playlist, on_title, |seg, bytes| {
+            let path_lower = seg
+                .url
+                .split('?')
+                .next()
+                .unwrap_or(&seg.url)
+                .to_ascii_lowercase();
+            let is_ts = path_lower.ends_with(".ts") || looks_like_mpegts(&bytes);
 
-        while !is_stopped(&cancel, &stop_thread) {
-            if !first_fetch {
-                match fetch_playlist(&agent, &media_url) {
-                    Ok((base, txt)) => {
-                        consecutive_fetch_errors = 0;
-                        playlist = parse_hls_media_playlist(&txt, &base);
-                    }
-                    Err(_) => {
-                        consecutive_fetch_errors += 1;
-                        if consecutive_fetch_errors >= 5 {
-                            break;
-                        }
-                        sleep_cancelable_either(Duration::from_millis(1200), &cancel, &stop_thread);
-                        continue;
-                    }
-                }
-            }
-            first_fetch = false;
-
-            let start_idx = compute_live_edge_start_idx(&playlist, &mut last_seq);
-
-            let mut downloaded_any = false;
-            for seg in playlist.segments.iter().skip(start_idx) {
-                if is_stopped(&cancel, &stop_thread) {
-                    break;
-                }
-                if let Some(prev) = last_seq {
-                    if seg.seq <= prev {
-                        continue;
-                    }
-                }
-
-                if let Ok(bytes) = fetch_bytes(&agent, &seg.url) {
-                    if is_stopped(&cancel, &stop_thread) {
-                        break;
-                    }
-                    if let Some(t) = &seg.title {
-                        if !t.is_empty() && *t != last_title {
-                            last_title = t.clone();
-                            on_title(t.clone());
-                        }
-                    }
-
-                    downloaded_any = true;
-                    consecutive_seg_errors = 0;
-                    last_seq = Some(seg.seq);
-
-                    let path_lower = seg
-                        .url
-                        .split('?')
-                        .next()
-                        .unwrap_or(&seg.url)
-                        .to_ascii_lowercase();
-                    let is_ts = path_lower.ends_with(".ts") || looks_like_mpegts(&bytes);
-
-                    let payload: &[u8] = if is_ts {
-                        demux_out.clear();
-                        ts_demux.push(&bytes, &mut demux_out);
-                        &demux_out
-                    } else {
-                        strip_leading_id3v2(&bytes)
-                    };
-
-                    if !payload.is_empty() && !writer.write_all_cancelable(payload) {
-                        writer.close();
-                        return;
-                    }
-                } else {
-                    last_seq = Some(seg.seq);
-                    consecutive_seg_errors += 1;
-                    if consecutive_seg_errors >= 5 {
-                        writer.close();
-                        return;
-                    }
-                }
-            }
-
-            if playlist.end_list {
-                break;
-            }
-
-            if downloaded_any {
-                consecutive_empty_polls = 0;
+            let payload: &[u8] = if is_ts {
+                demux_out.clear();
+                ts_demux.push(&bytes, &mut demux_out);
+                &demux_out
             } else {
-                consecutive_empty_polls += 1;
-                if consecutive_empty_polls >= 6 {
-                    break;
-                }
-            }
+                strip_leading_id3v2(&bytes)
+            };
 
-            let wait_ms = if downloaded_any {
-                ((playlist.target_duration * 0.45) * 1000.0) as u64
-            } else {
-                ((playlist.target_duration * 0.35) * 1000.0) as u64
+            if !payload.is_empty() && !writer.write_all_cancelable(payload) {
+                // The decoder owns the reason for closing the read end.
+                stop_thread.store(true, Ordering::Relaxed);
             }
-            .clamp(500, 4000);
-            sleep_cancelable_either(Duration::from_millis(wait_ms), &cancel, &stop_thread);
-        }
-
+            Ok(())
+        });
         writer.close();
+        result
     });
 
     ContinuousHlsFeed {
@@ -569,84 +660,62 @@ pub fn run_fmp4_hls_loop<F, T>(
     initial_playlist: HlsMediaPlaylist,
     cancel: &AtomicBool,
     bytes_counter: &AtomicU64,
-    mut on_title: T,
+    on_title: T,
+    on_chunk: F,
+) -> Result<(), String>
+where
+    F: FnMut(Vec<u8>) -> Result<(), String>,
+    T: FnMut(String),
+{
+    run_fmp4(
+        agent,
+        media_url,
+        initial_playlist,
+        cancel,
+        (bytes_counter, &HlsCounters::default()),
+        on_title,
+        on_chunk,
+    )
+}
+
+pub(super) fn run_fmp4<F, T>(
+    agent: &ureq::Agent,
+    media_url: &str,
+    initial_playlist: HlsMediaPlaylist,
+    cancel: &AtomicBool,
+    (bytes_counter, counters): (&AtomicU64, &HlsCounters),
+    on_title: T,
     mut on_chunk: F,
 ) -> Result<(), String>
 where
     F: FnMut(Vec<u8>) -> Result<(), String>,
     T: FnMut(String),
 {
-    let mut playlist = initial_playlist;
-    let mut first_fetch = true;
-    let mut last_seq: Option<u64> = None;
     let mut cached_map_url: Option<String> = None;
-    let mut cached_map_bytes: Vec<u8> = Vec::new();
-    let mut last_title = String::new();
-    let mut consecutive_empty_polls = 0_u32;
-
-    while !cancel.load(Ordering::Relaxed) {
-        if !first_fetch {
-            let (base, txt) = fetch_playlist(agent, media_url)?;
-            playlist = parse_hls_media_playlist(&txt, &base);
+    let mut cached_map_bytes = Vec::new();
+    let playback = Playback {
+        agent,
+        cancel,
+        stop: &AtomicBool::new(false),
+        counters,
+    };
+    playback.drive(media_url, initial_playlist, on_title, |seg, bytes| {
+        if seg.map_url != cached_map_url {
+            cached_map_bytes = match &seg.map_url {
+                Some(url) => playback.fetch(url, false)?,
+                None => Vec::new(),
+            };
+            cached_map_url.clone_from(&seg.map_url);
         }
-        first_fetch = false;
-
-        let start_idx = compute_live_edge_start_idx(&playlist, &mut last_seq);
-
-        let mut downloaded_any = false;
-        for seg in playlist.segments.iter().skip(start_idx) {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            if let Some(prev) = last_seq {
-                if seg.seq <= prev {
-                    continue;
-                }
-            }
-            if let Some(map_url) = &seg.map_url {
-                if cached_map_url.as_ref() != Some(map_url) {
-                    cached_map_bytes = fetch_bytes(agent, map_url)?;
-                    cached_map_url = Some(map_url.clone());
-                }
-            }
-
-            let seg_bytes = fetch_bytes(agent, &seg.url)?;
-            if cancel.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            if let Some(t) = &seg.title {
-                if !t.is_empty() && *t != last_title {
-                    last_title = t.clone();
-                    on_title(t.clone());
-                }
-            }
-
-            downloaded_any = true;
-            bytes_counter.fetch_add(seg_bytes.len() as u64, Ordering::Relaxed);
-            last_seq = Some(seg.seq);
-
-            let mut combined = Vec::with_capacity(cached_map_bytes.len() + seg_bytes.len());
-            combined.extend_from_slice(&cached_map_bytes);
-            combined.extend_from_slice(&seg_bytes);
-            on_chunk(combined)?;
+        if playback.stopped() {
+            return Ok(());
         }
-
-        if playlist.end_list {
-            break;
-        }
-        if downloaded_any {
-            consecutive_empty_polls = 0;
-        } else {
-            consecutive_empty_polls += 1;
-            if consecutive_empty_polls >= 6 {
-                return Err("HLS playlist stalled".to_string());
-            }
-        }
-        let wait_ms = ((playlist.target_duration * 0.45) * 1000.0) as u64;
-        sleep_cancelable(Duration::from_millis(wait_ms.clamp(500, 4000)), cancel);
-    }
-
-    Ok(())
+        bytes_counter.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        let mut combined = Vec::with_capacity(cached_map_bytes.len() + bytes.len());
+        combined.extend_from_slice(&cached_map_bytes);
+        combined.extend_from_slice(&bytes);
+        on_chunk(combined)
+    })
 }
 
 pub fn fetch_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
@@ -661,27 +730,56 @@ fn fetch_playlist(agent: &ureq::Agent, url: &str) -> Result<(String, String), St
         .call()
         .map_err(|e| format!("HTTP GET failed ({url}): {e}"))?;
     let base = resp.get_url().to_owned();
-    let mut s = String::new();
-    resp.into_reader()
-        .take(1024 * 1024)
-        .read_to_string(&mut s)
-        .map_err(|e| format!("Failed reading text ({url}): {e}"))?;
-    Ok((base, s))
+    Ok((base, read_playlist(resp.into_reader())?))
 }
 
-pub fn fetch_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+struct DownloadError {
+    message: String,
+    retry: bool,
+}
+
+fn download(
+    agent: &ureq::Agent,
+    url: &str,
+    live_edge: bool,
+    timeout: Duration,
+) -> Result<Vec<u8>, DownloadError> {
     let resp = agent
         .get(url)
+        .timeout(timeout)
         .set("User-Agent", "AsciiRadio/1.0")
         .set("Accept", "*/*")
         .call()
-        .map_err(|e| format!("HTTP GET failed ({url}): {e}"))?;
-    let mut buf = Vec::with_capacity(32 * 1024);
-    resp.into_reader()
-        .take(8 * 1024 * 1024)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("Failed reading segment ({url}): {e}"))?;
-    Ok(buf)
+        .map_err(|e| DownloadError {
+            retry: match &e {
+                ureq::Error::Status(code, _) => {
+                    matches!(code, 408 | 429 | 500 | 502 | 503 | 504) || (*code == 404 && live_edge)
+                }
+                ureq::Error::Transport(t) => matches!(
+                    t.kind(),
+                    ureq::ErrorKind::Io | ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns
+                ),
+            },
+            message: format!("HLS HTTP request failed: {e}"),
+        })?;
+    let length = resp
+        .header("Content-Length")
+        .and_then(|v| v.parse::<u64>().ok());
+    let bytes = read_limited(resp.into_reader(), SEGMENT_LIMIT).map_err(|e| DownloadError {
+        message: format!("HLS segment read failed: {e}"),
+        retry: e.kind() != io::ErrorKind::InvalidData,
+    })?;
+    if bytes.is_empty() || length.is_some_and(|n| n > bytes.len() as u64) {
+        return Err(DownloadError {
+            message: "Incomplete HLS segment".into(),
+            retry: true,
+        });
+    }
+    Ok(bytes)
+}
+
+pub fn fetch_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+    download(agent, url, false, Duration::from_secs(12)).map_err(|e| e.message)
 }
 
 fn compute_live_edge_start_idx(playlist: &HlsMediaPlaylist, last_seq: &mut Option<u64>) -> usize {
@@ -724,5 +822,16 @@ pub fn sleep_cancelable(dur: Duration, cancel: &AtomicBool) {
         let s = step.min(dur - elapsed);
         thread::sleep(s);
         elapsed += s;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stall_timeout_tracks_target_duration_with_bounds() {
+        for (target, seconds) in [(2., 10), (5., 15), (15., 45), (30., 90), (60., 120)] {
+            assert_eq!(stall_timeout(target), Duration::from_secs(seconds));
+        }
     }
 }
