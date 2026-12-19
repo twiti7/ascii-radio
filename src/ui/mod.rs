@@ -850,8 +850,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, snap: &UiSnapshot<'_>) {
             .map(|percent| format!("{percent}%"))
             .unwrap_or_else(|| "--".into());
         let line = format!(
-            " Buffer {fill:>4} | Underruns {} | Reconnects {} | [i] Hide",
-            stats.underruns, stats.reconnects
+            " Buffer {fill:>4} | Underruns {} | Reconnects {} | HLS retries {} skipped {} | [i] Hide",
+            stats.underruns, stats.reconnects,stats.hls_retries,stats.hls_skipped
         );
         frame.render_widget(
             Paragraph::new(line).style(Style::default().fg(snap.theme.primary)),

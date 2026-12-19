@@ -1,5 +1,32 @@
 use std::io::Read;
 
+const PLAYLIST_LIMIT: usize = 512 * 1024;
+const HLS_LIMIT: usize = 1024 * 1024;
+pub(super) const SEGMENT_LIMIT: usize = 8 * 1024 * 1024;
+
+pub(super) fn read_limited(reader: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(32 * 1024);
+    reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Response exceeds {limit} byte limit"),
+        ));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn read_playlist(reader: impl Read) -> Result<String, String> {
+    // A generic M3U URL can also serve HLS. Classify by content.
+    let bytes =
+        read_limited(reader, HLS_LIMIT).map_err(|e| format!("Playlist read failed: {e}"))?;
+    let body = String::from_utf8(bytes).map_err(|e| format!("Invalid playlist: {e}"))?;
+    if body.len() > PLAYLIST_LIMIT && !is_hls_content(&body) {
+        return Err(format!("Playlist exceeds {PLAYLIST_LIMIT} byte limit"));
+    }
+    Ok(body)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedSource {
     DirectStream {
@@ -73,11 +100,7 @@ pub fn resolve_stream_source(agent: &ureq::Agent, url: &str) -> Result<ResolvedS
             });
         }
 
-        let mut body = String::new();
-        resp.into_reader()
-            .take(512 * 1024)
-            .read_to_string(&mut body)
-            .map_err(|e| format!("Failed reading playlist body: {e}"))?;
+        let body = read_playlist(resp.into_reader())?;
 
         let path_lower = final_url
             .split('?')
