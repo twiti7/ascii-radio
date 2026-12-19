@@ -1,5 +1,8 @@
 use ascii_radio::audio::engine::{probe_stream_url, PlaybackState, PlayerEvent, PlayerHandle};
-use ascii_radio::audio::hls::{resolve_hls_media, start_continuous_hls_feeder};
+use ascii_radio::audio::hls::{
+    fetch_bytes, parse_hls_media_playlist, resolve_hls_media, run_fmp4_hls_loop,
+    start_continuous_hls_feeder,
+};
 use ascii_radio::stations::Station;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -366,7 +369,7 @@ fn hls_uses_redirect_base_skips_expired_segment_and_refreshes() {
     );
     let mut bytes = Vec::new();
     feed.reader.read_to_end(&mut bytes).unwrap();
-    feed.feeder_handle.join().unwrap();
+    feed.feeder_handle.join().unwrap().unwrap();
     assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["First", "Second"]);
     assert_eq!(bytes.len(), expected.len());
     assert!(bytes == expected);
@@ -390,4 +393,207 @@ fn joining_mp3_mid_frame_skips_an_isolated_adts_marker() {
         let r = probe_stream_url(&server.url(path)).unwrap();
         assert_eq!((r.codec.as_str(), r.sample_rate), ("MP3", 44100));
     }
+}
+
+#[test]
+fn hls_segment_and_playlist_limits() {
+    let server = Server::new(|path, s| {
+        let mut bytes = match path {
+            "/exact" => vec![1; 8 * 1024 * 1024],
+            "/over" => vec![1; 8 * 1024 * 1024 + 1],
+            "/plain.m3u" => vec![b' '; 512 * 1024 + 1],
+            _ => vec![b' '; 1024 * 1024 + usize::from(path == "/over.m3u8")],
+        };
+        if path.ends_with("m3u8") {
+            bytes[..7].copy_from_slice(b"#EXT-X-");
+        }
+        reply(s, "application/octet-stream", &bytes);
+    });
+    let agent = ureq::agent();
+    assert_eq!(
+        fetch_bytes(&agent, &server.url("/exact")).unwrap().len(),
+        8 * 1024 * 1024
+    );
+    assert!(fetch_bytes(&agent, &server.url("/over"))
+        .unwrap_err()
+        .contains("limit"));
+    let resolve =
+        |path| ascii_radio::audio::playlist::resolve_stream_source(&agent, &server.url(path));
+    assert!(resolve("/exact.m3u8").is_ok());
+    for path in ["/over.m3u8", "/plain.m3u"] {
+        assert!(resolve(path).unwrap_err().contains("limit"));
+    }
+}
+
+#[test]
+fn fmp4_recovers_from_503_and_truncated_body_without_duplicate_data() {
+    let count = Arc::new(AtomicU64::default());
+    let calls = count.clone();
+    let server = Server::new(move |path, s| {
+        if path == "/init" {
+            reply(s, "video/mp4", b"init");
+            return;
+        }
+        match calls.fetch_add(1, Ordering::Relaxed) {
+            0 => {
+                let _ = write!(s, "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n");
+            }
+            1 => {
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\ncut");
+            }
+            _ => reply(s, "video/mp4", b"complete"),
+        }
+    });
+    let url = server.url("/live.m3u8");
+    let playlist = parse_hls_media_playlist(
+        "#EXTM3U\n#EXT-X-MAP:URI=\"init\"\n#EXTINF:1,\na.m4s\n#EXT-X-ENDLIST",
+        &url,
+    );
+    let mut chunks = Vec::new();
+    run_fmp4_hls_loop(
+        &ureq::agent(),
+        &url,
+        playlist,
+        &AtomicBool::default(),
+        &AtomicU64::default(),
+        |_| {},
+        |chunk| {
+            chunks.push(chunk);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(chunks, [b"initcomplete"]);
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn hls_live_edge_retries_404_skips_403_and_handles_sequence_reset() {
+    let forbidden = Arc::new(AtomicU64::default());
+    let old = forbidden.clone();
+    let fresh = Arc::new(AtomicU64::default());
+    let latest = fresh.clone();
+    let server = Server::new(move |path, s| match path {
+        "/old.aac" => {
+            old.fetch_add(1, Ordering::Relaxed);
+            let _ = write!(s, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+        }
+        "/new.aac" if latest.fetch_add(1, Ordering::Relaxed) == 0 => {
+            let _ = write!(s, "HTTP/1.1 404 Missing\r\nContent-Length: 0\r\n\r\n");
+        }
+        "/new.aac" => reply(s, "audio/aac", b"first"),
+        "/reset.aac" => reply(s, "audio/aac", b"second"),
+        _ => reply(
+            s,
+            "text/plain",
+            b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1,\nreset.aac\n#EXT-X-ENDLIST",
+        ),
+    });
+    let url = server.url("/live.m3u8");
+    let playlist = parse_hls_media_playlist(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:99\n\
+         #EXTINF:1,\nold.aac\n#EXTINF:1,\nnew.aac",
+        &url,
+    );
+    let mut feed = start_continuous_hls_feeder(
+        ureq::agent(),
+        url,
+        playlist,
+        Arc::default(),
+        Arc::default(),
+        |_| {},
+    );
+    let mut bytes = Vec::new();
+    feed.reader.read_to_end(&mut bytes).unwrap();
+    feed.feeder_handle.join().unwrap().unwrap();
+    assert_eq!(bytes, b"firstsecond");
+    assert_eq!(forbidden.load(Ordering::Relaxed), 1);
+    assert_eq!(fresh.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn switching_and_pausing_cancel_hls_retries() {
+    let (tx, rx) = mpsc::channel();
+    let server = Server::new(move |path, s| {
+        if path.ends_with("m3u8") {
+            let body = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n{}.aac",
+                path.trim_end_matches(".m3u8")
+            );
+            reply(s, "application/vnd.apple.mpegurl", body.as_bytes());
+        } else {
+            let _ = write!(s, "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n");
+            let _ = tx.send(path.to_owned());
+        }
+    });
+    let player = PlayerHandle::headless();
+    for name in ["old", "new"] {
+        player.play(station(server.url(&format!("/{name}.m3u8"))));
+        for _ in 0..2 {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                format!("/{name}.aac")
+            );
+        }
+    }
+    player.toggle_pause();
+    wait_for(&player, |ev| {
+        matches!(ev, PlayerEvent::StateChanged(PlaybackState::Paused))
+    });
+    assert!(rx.recv_timeout(Duration::from_millis(650)).is_err());
+    assert_eq!(player.diagnostics().hls_retries, 2);
+    assert_eq!(player.diagnostics().hls_skipped, 0);
+}
+
+#[test]
+fn hls_unchanged_playlist_stalls_after_elapsed_timeout() {
+    const BODY: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.aac";
+    let server = Server::new(|path, s| {
+        if path == "/a.aac" {
+            reply(s, "audio/aac", b"once");
+        } else {
+            reply(s, "application/vnd.apple.mpegurl", BODY.as_bytes());
+        }
+    });
+    let url = server.url("/live.m3u8");
+    let playlist = parse_hls_media_playlist(BODY, &url);
+    let start = Instant::now();
+    let mut feed = start_continuous_hls_feeder(
+        ureq::agent(),
+        url,
+        playlist,
+        Arc::default(),
+        Arc::default(),
+        |_| {},
+    );
+    let mut bytes = Vec::new();
+    feed.reader.read_to_end(&mut bytes).unwrap();
+    let error = feed.feeder_handle.join().unwrap().unwrap_err();
+    assert!(error.contains("stalled"));
+    assert!(start.elapsed() >= Duration::from_secs(10));
+    assert_eq!(bytes, b"once");
+}
+
+#[test]
+fn hls_exhausted_retries_report_the_http_error_and_count_one_skip() {
+    let server = Server::new(|path, s| {
+        if path.ends_with("m3u8") {
+            reply(
+                s,
+                "application/vnd.apple.mpegurl",
+                b"#EXTM3U\n#EXTINF:1,\na.aac\n#EXT-X-ENDLIST",
+            );
+        } else {
+            let _ = write!(s, "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    let player = PlayerHandle::headless();
+    player.play(station(server.url("/live.m3u8")));
+    wait_for(
+        &player,
+        |event| matches!(event, PlayerEvent::Error(message) if message.contains("503")),
+    );
+    let stats = player.diagnostics();
+    assert_eq!(stats.hls_retries, 2);
+    assert_eq!(stats.hls_skipped, 1);
 }
