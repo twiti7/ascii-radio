@@ -124,7 +124,9 @@ fn keyboard_mouse_filter_form_and_small_terminal() {
     )));
     assert_eq!(app.selected_actual_index(), Some(0));
     key(&mut app, KeyCode::Char('i'));
-    assert!(screen(&mut app, 100, 30).contains("Underruns 0"));
+    let footer = screen(&mut app, 100, 30);
+    assert!(footer.contains("Underruns 0"));
+    assert!(footer.contains("HLS retries 0 skipped 0"));
     let rect = app.last_geo.station_list_inner;
     let mouse = MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
