@@ -201,12 +201,19 @@ pub fn render_app(
     let mut geo = UiGeometry::default();
 
     let header_h = if area.height >= 22 { 5 } else { 3 };
+    let shortcuts = footer_shortcuts(area, snap.search_active);
+    let footer_h =
+        if snap.save_error.is_some() || (snap.diagnostics.is_some() && !snap.search_active) {
+            1
+        } else {
+            shortcuts.len().max(1) as u16
+        };
     let root_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(header_h),
             Constraint::Min(8),
-            Constraint::Length(1),
+            Constraint::Length(footer_h),
         ])
         .split(area);
 
@@ -227,7 +234,7 @@ pub fn render_app(
     geo.station_list_inner = render_station_pane(frame, body_chunks[0], snap, list_state);
     geo.visualizer_inner = render_right_pane(frame, body_chunks[1], snap);
 
-    render_footer(frame, root_chunks[2], snap);
+    render_footer(frame, root_chunks[2], snap, &shortcuts);
 
     match snap.modal {
         ActiveModal::None => {}
@@ -836,7 +843,58 @@ fn render_visualizer_pane(frame: &mut Frame<'_>, area: Rect, snap: &UiSnapshot<'
     inner
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect, snap: &UiSnapshot<'_>) {
+fn footer_shortcuts(area: Rect, search: bool) -> Vec<&'static str> {
+    let width = usize::from(area.width);
+    let max_rows = match area.height {
+        0..=13 => 1,
+        14..=19 => 2,
+        _ => 3,
+    };
+    let menus: &[&str] = if search {
+        &[
+            "[Type]Filter [Up/Down]Select [Enter]Play [Esc]Cancel",
+            "[Enter]Play [Esc]Cancel",
+            "[Esc]Cancel",
+            "Esc",
+        ]
+    } else {
+        &[
+            "[Enter]Play [Space]Pause [s]Stop [+/-]Vol [m]Mute [c]Country [a]Add [p]Paste [e]Edit [d]Del [*]Fav [/]Find [b]Browser [v]VU [i]Stats [g]EQ [l]Loud [t]Theme [f]Font [?]Help [q]Quit",
+            "[Enter]Play [Space]Pause [s]Stop [+/-]Vol [m]Mute [/]Find [b]Browser [a]Add [*]Fav [v]VU [g]EQ [?]Help [q]Quit",
+            "[Enter]Play [Space]Pause [+/-]Vol [b]Browser [v]VU [?]Help [q]Quit",
+            "[Enter]Play [b]Browser [?]Help [q]Quit",
+            "[b]Browser [?]Help [q]Quit",
+            "[?]Help [q]Quit",
+            "[?]Help",
+            "?"
+        ]
+    };
+    for &menu in menus {
+        let mut lines = Vec::with_capacity(max_rows);
+        // Find the narrowest balanced layout for the fewest possible rows.
+        // Each ASCII key/action pair stays on one line.
+        for rows in 1..=max_rows {
+            for limit in (menu.len() + 1).div_ceil(rows).saturating_sub(1)..=width {
+                lines.clear();
+                let mut rest = menu;
+                while lines.len() < rows {
+                    if rest.len() <= limit {
+                        lines.push(rest);
+                        return lines;
+                    }
+                    let Some(end) = rest[..=limit].rfind(' ') else {
+                        break;
+                    };
+                    lines.push(&rest[..end]);
+                    rest = &rest[end + 1..];
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn render_footer(frame: &mut Frame<'_>, area: Rect, snap: &UiSnapshot<'_>, shortcuts: &[&str]) {
     if let Some(error) = snap.save_error {
         frame.render_widget(
             Paragraph::new(error).style(Style::default().fg(snap.theme.err_badge)),
@@ -859,16 +917,21 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, snap: &UiSnapshot<'_>) {
         );
         return;
     }
-    let help = if snap.search_active {
-        " [Type] Filter stations  [Up/Down] Select  [Enter] Play  [Esc] Cancel filter "
-    } else {
-        " [Enter]Play [Space]Pause [s]Stop [+/-]Vol [m]Mute [c]Country [a]Add [p]Paste [e]Edit [d]Del [*]Fav [/]Find [v]VU [i]Stats [g]EQ [l]Loud [t]Theme [f]Font [?]Help [q]Quit "
-    };
-    let line = Line::from(Span::styled(
-        truncate_chars(help, area.width as usize),
-        Style::default().fg(snap.theme.muted),
-    ));
-    frame.render_widget(Paragraph::new(line), area);
+    for (row, line) in shortcuts.iter().take(area.height as usize).enumerate() {
+        let mut x = area.x + area.width.saturating_sub(line.len() as u16) / 2;
+        for item in line.split_whitespace() {
+            let (key, label) = item.split_at(item.find(']').map_or(item.len(), |i| i + 1));
+            let y = area.y + row as u16;
+            frame
+                .buffer_mut()
+                .set_string(x, y, key, Style::default().fg(snap.theme.primary));
+            x += key.len() as u16;
+            frame
+                .buffer_mut()
+                .set_string(x, y, label, Style::default().fg(snap.theme.text));
+            x += label.len() as u16 + 1;
+        }
+    }
 }
 
 fn render_station_form_modal(
@@ -1213,9 +1276,9 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         ("p or Ctrl+V on main", "Quick paste stream URL & add"),
         ("* (asterisk)", "Toggle favorite station"),
         ("c", "Cycle country filter"),
-        ("/", "Live search / filter stations"),
+        ("/ or b", "Local search / Radio Browser"),
         ("i", "Toggle audio diagnostics"),
-        ("v", "Cycle 6 VU meter / spectrum modes"),
+        ("v", "Cycle 7 VU meter / spectrum modes"),
         ("g", "7-band Graphic Equalizer & presets"),
         ("l", "Toggle Loudness contour (dynamic bass/treble)"),
         ("t / f", "Cycle 5 themes / 3 ASCII fonts"),

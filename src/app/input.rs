@@ -4,6 +4,8 @@ impl App {
     pub(super) fn handle_event(&mut self, event: Event) {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key),
+            Event::Paste(text) if self.browser.open => self.browser.paste(&text),
+            Event::Mouse(_) if self.browser.open => {}
             Event::Paste(text) => self.handle_paste(&text),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             _ => {}
@@ -43,6 +45,11 @@ impl App {
         // Global Ctrl+C quit
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
+            return;
+        }
+
+        if self.browser.open {
+            self.browser_key(key.code);
             return;
         }
 
@@ -134,6 +141,7 @@ impl App {
                 self.player.toggle_mute();
                 self.persist_ui_settings();
             }
+            KeyCode::Char('b' | 'B') => self.browser.enter(),
             KeyCode::Char('a') | KeyCode::Char('A') => {
                 self.open_add_modal(None);
             }

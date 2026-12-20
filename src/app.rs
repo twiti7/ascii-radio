@@ -29,6 +29,7 @@ pub struct AppConfig {
 }
 
 pub struct App {
+    browser: browser::Browser,
     store: StationStore,
     player: PlayerHandle,
     analyzer: AudioAnalyzer,
@@ -131,6 +132,7 @@ impl App {
         let output_format_label = player.output_format_label();
 
         let mut app = Self {
+            browser: Default::default(),
             store,
             player,
             analyzer,
@@ -220,8 +222,10 @@ impl App {
         dt: f32,
         mut needs_redraw: bool,
     ) -> io::Result<Duration> {
+        needs_redraw |= self.browser.poll();
         if self.drain_player_events() {
             needs_redraw = true;
+            self.check_preview();
         }
         if self.expire_toast() {
             needs_redraw = true;
@@ -267,6 +271,10 @@ impl App {
     fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
         let elapsed_secs = self.current_elapsed_secs();
         let theme = Theme::from_kind(self.theme_kind, self.ascii_only);
+        if self.browser.open {
+            self.draw_browser(frame, &theme);
+            return;
+        }
         let toast_str = self.toast.as_ref().map(|(s, _)| s.as_str());
 
         let selected_row_index = self.selected_row_index();
@@ -532,16 +540,20 @@ impl App {
             self.playing_index = Some(idx);
             self.last_station_url = Some(station.url.clone());
             self.persist_ui_settings();
-            self.track_title.clear();
-            self.icy_genre.clear();
-            self.codec_info.clear();
-            self.bitrate_kbps = None;
-            self.play_started_at = None;
-            self.accumulated_secs = 0;
-            self.last_error = None;
-            self.state = PlaybackState::Buffering;
-            self.player.play(station);
+            self.start_stream(station);
         }
+    }
+
+    fn start_stream(&mut self, station: Station) {
+        self.track_title.clear();
+        self.icy_genre.clear();
+        self.codec_info.clear();
+        self.bitrate_kbps = None;
+        self.play_started_at = None;
+        self.accumulated_secs = 0;
+        self.last_error = None;
+        self.state = PlaybackState::Buffering;
+        self.player.play(station);
     }
 
     fn stop_playback(&mut self) {
@@ -586,6 +598,7 @@ impl App {
     }
 }
 
+mod browser;
 mod input;
 
 #[cfg(test)]

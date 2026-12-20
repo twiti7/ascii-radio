@@ -21,6 +21,8 @@ pub struct AudioAnalyzer {
     bar_peak_hold: Vec<f32>,
 
     pub vu_left: f32,
+    /// Smoothed linear RMS for the two analog needles.
+    pub analog_rms: [f32; 2],
     pub vu_right: f32,
     pub peak_left: f32,
     pub peak_right: f32,
@@ -56,6 +58,7 @@ impl AudioAnalyzer {
             bar_peaks: vec![0.0; MAX_BARS],
             bar_peak_hold: vec![0.0; MAX_BARS],
             vu_left: 0.0,
+            analog_rms: [0.0; 2],
             vu_right: 0.0,
             peak_left: 0.0,
             peak_right: 0.0,
@@ -139,6 +142,7 @@ impl AudioAnalyzer {
 
         let rms_l = (sum_sq_l / FFT_SIZE as f32).sqrt();
         let rms_r = (sum_sq_r / FFT_SIZE as f32).sqrt();
+        self.update_needles([rms_l, rms_r], dt);
 
         // Map -56 dBFS .. 0 dBFS into 0.0 .. 1.0
         let db_l = amp_to_db(rms_l.max(max_l * 0.35));
@@ -245,7 +249,19 @@ impl AudioAnalyzer {
         self.bin_map_key = (self.sample_rate, n_bars);
     }
 
+    fn update_needles(&mut self, levels: [f32; 2], dt: f32) {
+        // A step reaches 99% in about 300 ms, independent of frame rate.
+        let alpha = 1.0 - (-dt / 0.065).exp();
+        for (needle, level) in self.analog_rms.iter_mut().zip(levels) {
+            *needle += (level - *needle) * alpha;
+            if *needle < 1e-6 {
+                *needle = 0.0;
+            }
+        }
+    }
+
     fn decay_to_idle(&mut self, dt: f32) {
+        self.update_needles([0.0; 2], dt);
         let drop = dt * 3.0;
         let peak_drop = dt * 1.6;
         self.vu_left = (self.vu_left - drop).max(0.0);
@@ -266,6 +282,7 @@ impl AudioAnalyzer {
 
     pub fn is_idle(&self) -> bool {
         self.vu_left < 0.005
+            && self.analog_rms.iter().all(|&v| v < 0.005)
             && self.vu_right < 0.005
             && self.peak_left < 0.005
             && self.peak_right < 0.005
