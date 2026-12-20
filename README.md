@@ -104,6 +104,7 @@ ascii-radio [OPTIONS] [STREAM_URL]
 | `*` | Toggle favorite |
 | `c` | Cycle country filter (`ALL` / country) |
 | `/` | Live search / filter stations |
+| `b` | Open [Radio Browser](https://www.radio-browser.info/) |
 | `i` | Show or hide audio diagnostics in the footer |
 | `v` | Cycle VU meter / audio visualizer mode (1–6) |
 | `g` | Open 7-band Graphic Equalizer (`←/→` band, `↑/↓` dB, `p` preset, `l` loud, `0` zero, `r` flat) |
@@ -114,6 +115,14 @@ ascii-radio [OPTIONS] [STREAM_URL]
 | `q` / `Ctrl+C` | Quit |
 
 ---
+
+## Radio Browser
+
+Press `b` to load popular stations from the public [Radio Browser API](https://docs.radio-browser.info/). Search terms and filters go to the catalog when submitted. No API key is required.
+
+Use Tab to move between name, country, genre, quality and results. Type a country name, two-letter code or genre, or use Left/Right for suggestions. Choose a minimum bitrate or FLAC with Left/Right. Press Enter to search, then use Up/Down and PgUp/PgDn to browse.
+
+In results, Enter previews the selected station. Press `a` to save it or `*` to save as a favorite. Saving the current preview keeps it playing. Esc restores the previous playback state after an unsaved preview. Press `/` to edit the search or F2 to toggle the last 50 previews from this session.
 
 ## Audio diagnostics
 

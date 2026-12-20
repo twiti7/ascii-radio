@@ -1213,7 +1213,7 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         ("p or Ctrl+V on main", "Quick paste stream URL & add"),
         ("* (asterisk)", "Toggle favorite station"),
         ("c", "Cycle country filter"),
-        ("/", "Live search / filter stations"),
+        ("/ or b", "Local search / Radio Browser"),
         ("i", "Toggle audio diagnostics"),
         ("v", "Cycle 6 VU meter / spectrum modes"),
         ("g", "7-band Graphic Equalizer & presets"),

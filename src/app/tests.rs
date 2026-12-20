@@ -46,7 +46,7 @@ fn loudness_key_reaches_audio_sink_and_persists() {
     std::fs::remove_file(path).unwrap();
 }
 
-fn fixture(test: &str, player: PlayerHandle) -> App {
+pub(super) fn fixture(test: &str, player: PlayerHandle) -> App {
     let path = std::env::temp_dir().join(format!("ascii-radio-{test}-{}.json", std::process::id()));
     let mut store = StationStore {
         path,
@@ -72,7 +72,7 @@ fn key(app: &mut App, code: KeyCode) {
     app.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
 }
 
-fn screen(app: &mut App, w: u16, h: u16) -> String {
+pub(super) fn screen(app: &mut App, w: u16, h: u16) -> String {
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
     terminal.draw(|frame| app.draw(frame)).unwrap();
     terminal

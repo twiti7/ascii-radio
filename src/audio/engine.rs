@@ -415,7 +415,7 @@ impl Drop for PlayerHandle {
     }
 }
 
-fn build_http_agent() -> ureq::Agent {
+pub(crate) fn build_http_agent() -> ureq::Agent {
     let builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(8))
         .timeout_read(Duration::from_secs(12))
