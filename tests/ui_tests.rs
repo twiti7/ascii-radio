@@ -15,6 +15,44 @@ use ratatui::widgets::ListState;
 use ratatui::Terminal;
 
 #[test]
+fn analog_vu_tracks_channels_and_renders_in_both_character_sets() {
+    use ascii_radio::ui::visualizer::render_visualizer;
+    assert_eq!(VisualizerMode::StereoVu.next(), VisualizerMode::AnalogVu);
+    assert!(!VisualizerMode::AnalogVu.needs_fft());
+    let mut a = AudioAnalyzer::new(48000);
+    let input = [0.5, 0.0].repeat(4096);
+    for _ in 0..10 {
+        a.process_stereo_slice(&input, false, 8, 0.03);
+    }
+    assert!((a.analog_rms[0] - 0.495).abs() < 0.001);
+    assert_eq!(a.analog_rms[1], 0.0);
+    for (w, h) in [(6, 3), (36, 12), (48, 7), (84, 11)] {
+        for ascii in [true, false] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let theme = Theme::from_kind(ThemeKind::RetroAmber, ascii);
+            term.draw(|f| render_visualizer(f, f.area(), VisualizerMode::AnalogVu, &a, &theme))
+                .unwrap();
+            let output = term
+                .backend()
+                .buffer()
+                .content
+                .chunks(w as usize)
+                .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(output.contains('L') && output.contains('R'));
+            if ascii {
+                assert!(output.is_ascii());
+            }
+            if w >= 48 {
+                assert!(output.contains("-6.1 dBFS"));
+                assert!(output.contains("-36"));
+            }
+        }
+    }
+}
+
+#[test]
 fn test_render_big_text_and_polish_diacritics() {
     let rows = render_big_text("Łódź 357", FontStyle::Block, 80, 0);
     assert_eq!(rows.len(), 3);
@@ -62,6 +100,7 @@ fn test_render_app_all_visualizers_themes_and_modals() {
     let vis_modes = [
         VisualizerMode::SpectrumBars,
         VisualizerMode::StereoVu,
+        VisualizerMode::AnalogVu,
         VisualizerMode::MirrorBars,
         VisualizerMode::RetroLed,
         VisualizerMode::WaveformMiniVu,
@@ -156,6 +195,7 @@ fn test_render_app_all_visualizers_themes_and_modals() {
                                 | VisualizerMode::MirrorBars
                                 | VisualizerMode::RetroLed
                                 | VisualizerMode::StereoVu
+                                | VisualizerMode::AnalogVu
                         )
                     {
                         let buf = terminal.backend().buffer();

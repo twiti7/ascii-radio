@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn keyboard_footer_keeps_complete_shortcuts_on_resize() {
+    let mut app = fixture("footer", PlayerHandle::headless());
+    for (w, h) in [(48, 14), (80, 24), (100, 30), (120, 35), (200, 30)] {
+        let text = screen(&mut app, w, h);
+        assert!(text.contains("[?]Help") && text.contains("[q]Quit"));
+        assert!(text.contains("[b]Browser"));
+        if w >= 80 {
+            for entry in [
+                "[c]Country",
+                "[p]Paste",
+                "[v]VU",
+                "[i]Stats",
+                "[l]Loud",
+                "[f]Font",
+            ] {
+                assert!(text.contains(entry), "{w} missing {entry}");
+            }
+        }
+    }
+    app.search_active = true;
+    assert!(screen(&mut app, 48, 14).contains("[Esc]Cancel"));
+    std::fs::remove_file(app.store.path).unwrap();
+}
+
+#[test]
 fn loudness_key_reaches_audio_sink_and_persists() {
     let path = std::env::temp_dir().join(format!(
         "ascii-radio-loudness-{}-{}.json",

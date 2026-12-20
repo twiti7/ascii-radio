@@ -13,13 +13,14 @@ A fast, lightweight, cross-platform terminal radio stream player written in pure
   - Add new streams by pasting a URL (`a`, `p` from clipboard, or `Ctrl+V` directly in the terminal)
   - Edit (`e`), delete (`d`), toggle favorites (`*`), and live search/filter (`/`)
   - Automatic format detection and station name derivation (from `icy-name` or the URL) when leaving Name blank
-- **6 Audio Visualizer / VU Meter Modes** (`v`):
+- **7 Audio Visualizer / VU Meter Modes** (`v`):
   1. `SPECTRUM BARS` — vertical FFT frequency analyzer with falling peak-hold caps
   2. `STEREO VU METER` — classic dual L/R horizontal and vertical dB meters
-  3. `MIRROR SPECTRUM` — symmetrical FFT spectrum expanding from a center axis
-  4. `RETRO LED EQ` — vintage segmented LED equalizer bars
-  5. `WAVE + MINI VU` — high-resolution Braille (or 7-bit ASCII) oscilloscope + compact L/R meters
-  6. `ECO MINIMAL` — ultra-low-CPU mode (disables FFT, drops render rate to ~6–7 FPS)
+  3. `ANALOG VU` — dual moving needles with smoothed RMS levels, a dBFS scale and an ASCII fallback
+  4. `MIRROR SPECTRUM` — symmetrical FFT spectrum expanding from a center axis
+  5. `RETRO LED EQ` — vintage segmented LED equalizer bars
+  6. `WAVE + MINI VU` — high-resolution Braille (or 7-bit ASCII) oscilloscope + compact L/R meters
+  7. `ECO MINIMAL` — ultra-low-CPU mode (disables FFT, drops render rate to ~6–7 FPS)
 - **3 ASCII / Block Font Styles** (`f`): `BLOCK`, `ASCII` (7-bit), and `COMPACT`
 - **7-Band Graphic Equalizer (`g`) & Loudness (`l`)**: live `63 Hz` – `16 kHz` (`-12` to `+12 dB`) `f64` biquad EQ with presets (`Flat`, `Bass Boost`, `Vocal / Radio`, `Warm`, `Bright`, `Late Night`), persistent `Custom` tuning, toggleable dynamic volume-aware Loudness contour, and stereo peak limiting
 - **5 Color Themes** (`t`): `Cyber Neon`, `Retro Amber`, `Matrix Green`, `Synthwave`, and `Classic Mono`
@@ -106,7 +107,7 @@ ascii-radio [OPTIONS] [STREAM_URL]
 | `/` | Live search / filter stations |
 | `b` | Open [Radio Browser](https://www.radio-browser.info/) |
 | `i` | Show or hide audio diagnostics in the footer |
-| `v` | Cycle VU meter / audio visualizer mode (1–6) |
+| `v` | Cycle VU meter / audio visualizer mode (1–7) |
 | `g` | Open 7-band Graphic Equalizer (`←/→` band, `↑/↓` dB, `p` preset, `l` loud, `0` zero, `r` flat) |
 | `l` | Toggle dynamic Loudness contour (bass/treble compensation) |
 | `t` | Cycle color theme (1–5) |

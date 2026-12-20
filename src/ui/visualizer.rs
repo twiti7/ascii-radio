@@ -6,12 +6,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use serde::{Deserialize, Serialize};
+mod analog;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum VisualizerMode {
     #[default]
     SpectrumBars,
     StereoVu,
+    AnalogVu,
     MirrorBars,
     RetroLed,
     WaveformMiniVu,
@@ -22,7 +24,8 @@ impl VisualizerMode {
     pub fn next(self) -> Self {
         match self {
             Self::SpectrumBars => Self::StereoVu,
-            Self::StereoVu => Self::MirrorBars,
+            Self::StereoVu => Self::AnalogVu,
+            Self::AnalogVu => Self::MirrorBars,
             Self::MirrorBars => Self::RetroLed,
             Self::RetroLed => Self::WaveformMiniVu,
             Self::WaveformMiniVu => Self::EcoMinimal,
@@ -32,12 +35,13 @@ impl VisualizerMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::SpectrumBars => "1/6 SPECTRUM BARS",
-            Self::StereoVu => "2/6 STEREO VU METER",
-            Self::MirrorBars => "3/6 MIRROR SPECTRUM",
-            Self::RetroLed => "4/6 RETRO LED EQ",
-            Self::WaveformMiniVu => "5/6 WAVE + MINI VU",
-            Self::EcoMinimal => "6/6 ECO MINIMAL (LOW CPU)",
+            Self::SpectrumBars => "1/7 SPECTRUM BARS",
+            Self::StereoVu => "2/7 STEREO VU METER",
+            Self::AnalogVu => "3/7 ANALOG VU",
+            Self::MirrorBars => "4/7 MIRROR SPECTRUM",
+            Self::RetroLed => "5/7 RETRO LED EQ",
+            Self::WaveformMiniVu => "6/7 WAVE + MINI VU",
+            Self::EcoMinimal => "7/7 ECO MINIMAL (LOW CPU)",
         }
     }
 
@@ -69,6 +73,7 @@ pub fn render_visualizer(
     match mode {
         VisualizerMode::SpectrumBars => render_spectrum_bars(frame, area, analyzer, theme),
         VisualizerMode::StereoVu => render_stereo_vu(frame, area, analyzer, theme),
+        VisualizerMode::AnalogVu => analog::render(frame, area, analyzer, theme),
         VisualizerMode::MirrorBars => render_mirror_bars(frame, area, analyzer, theme),
         VisualizerMode::RetroLed => render_retro_led(frame, area, analyzer, theme),
         VisualizerMode::WaveformMiniVu => render_waveform_mini_vu(frame, area, analyzer, theme),

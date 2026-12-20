@@ -127,15 +127,24 @@ impl App {
         f.render_widget(Line::styled(current, Style::default().fg(t.accent)), status);
         f.render_widget(Line::styled(format!(" {}", b.message), normal), notice);
         let tips = match b.focus {
-            RESULTS => " Enter listen  a save  * favorite  / search  PgUp/PgDn pages",
-            1 | 2 => " Left/Right explore or type   Enter search",
-            3 => " Left/Right minimum kbps or FLAC   Enter search",
-            _ => " Enter search   Down results   Country code / genre tag",
+            RESULTS if wide => " Enter listen  a save  * favorite  / search  PgUp/PgDn pages",
+            RESULTS if area.width >= 43 => " Enter play  a save  * fav  / find  PgUp/Dn",
+            RESULTS => "Enter play  a save  * fav  /find",
+            1 | 2 if wide => " Left/Right explore or type   Enter search",
+            1 | 2 => "< > explore or type  Enter find",
+            3 if wide => " Left/Right minimum kbps or FLAC   Enter search",
+            3 => "< > kbps or FLAC  Enter find",
+            _ if wide => " Enter search   Down results   Country code / genre tag",
+            _ => "Enter search  Down results",
         };
         f.render_widget(Line::styled(tips, bright), keys);
         f.render_widget(
             Line::styled(
-                " Esc back  F2 recent  Tab focus  + saved  * favorite",
+                if wide {
+                    " Esc back  F2 recent  Tab focus  + saved  * favorite"
+                } else {
+                    "Esc back  F2 recent  Tab focus"
+                },
                 normal,
             ),
             help,
